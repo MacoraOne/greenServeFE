@@ -1,7 +1,10 @@
+#define _XOPEN_SOURCE 700
 #include "vm.h"
 #include "profiler.h"
 #include "value.h"
 #include "lexer.h"
+#include "parser.h"
+#include "compiler.h"
 #include "module.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -9,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <ctype.h>
 typedef struct {
     GSCode * code;
     size_t ip, base;
@@ -34,6 +40,8 @@ struct GSVM {
 };
 /* Performs the operation described by this helper and manages its VM values. */
 static int vm_call(void * context, GSValue function, GSValue * args, size_t argc, GSValue * out);
+static void push_frame(GSVM *, GSCode *, GSEnvironment *);
+static int vm_execute(GSVM *, size_t, GSValue *);
 /* Performs the operation described by this helper and manages its VM values. */
 static void push(GSVM * v, GSValue x) {
     if(v->sp == v->stack_cap) {
@@ -283,14 +291,14 @@ static void module_error(GSVM * v, Frame * f, const char * module, const char * 
     v->errors++;
 }
 /* Performs the operation described by this helper and manages its VM values. */
-static int module_load(GSVM * v, Frame * f, const char * name, GSValue * out) {
+static int native_module_load(GSVM * v, Frame * f, const char * name, GSValue * out) {
     for(size_t i = 0;
     i < v->module_count;
     i++) if( ! strcmp(v->modules[i] .name, name)) { * out = gs_copy(v->modules[i] .value);
         return 1;
     }
     const char * envpath = getenv("GREENSERVE_MODULE_PATH");
-    char candidates[8][4096];
+    char candidates[64][4096];
     size_t count = 0;
     if(has_slash(name) || has_suffix(name, ".so")) {
         snprintf(candidates[count++], sizeof candidates[0], "%s", name);
@@ -299,9 +307,10 @@ static int module_load(GSVM * v, Frame * f, const char * name, GSValue * out) {
         snprintf(candidates[count++], sizeof candidates[0], "./%s.so", name);
         snprintf(candidates[count++], sizeof candidates[0], "./modules/%s.so", name);
         snprintf(candidates[count++], sizeof candidates[0], "%s.so", name);
+        if (count < 64) snprintf(candidates[count++], sizeof candidates[0], "/usr/local/lib/modules/%s.so", name);
         if(envpath && * envpath) {
             const char * p = envpath;
-            while( * p && count < 8) {
+            while( * p && count < 64) {
                 const char * q = strchr(p, ':');
                 size_t n = q ?(size_t)(q - p) : strlen(p);
                 if(n > 0 && n + 1 + strlen(name) + 3 < sizeof candidates[0]) {
@@ -362,6 +371,337 @@ static int module_load(GSVM * v, Frame * f, const char * name, GSValue * out) {
     v->module_count++; * out = module;
     return 1;
 }
+
+/* Resolve a script module beside its importer, in ./modules, or in the
+   configured module path. Dotted names map to directory components. */
+static int resolve_script_module(Frame *f, const char *name, char *out, size_t cap) {
+    char rel[2048], base[4096], candidate[4096];
+    size_t n = strlen(name);
+    if (!has_suffix(name, ".gsve")) return 0;
+    n -= 5;
+    if (n + 6 >= sizeof rel) return 0;
+    if (has_slash(name)) {
+        size_t full = strlen(name);
+        if (full + 1 > sizeof rel) return 0;
+        memcpy(rel, name, full + 1);
+    } else {
+        for (size_t i=0; i<n; i++) rel[i] = name[i] == '.' ? '/' : name[i];
+        memcpy(rel+n, ".gsve", 6);
+    }
+    if (name[0] == '/') return realpath(name, out) != NULL && strlen(out) < cap;
+    const char *src = f && f->code ? f->code->name : NULL;
+    if (src && src[0] && src[0] != '<') {
+        snprintf(base, sizeof base, "%s", src);
+        char *slash = strrchr(base, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(candidate, sizeof candidate, "%s/%s", base, rel);
+            if (realpath(candidate, out) && strlen(out) < cap) return 1;
+        }
+    }
+    snprintf(candidate, sizeof candidate, "./%s", rel);
+    if (realpath(candidate, out) && strlen(out) < cap) return 1;
+    snprintf(candidate, sizeof candidate, "./modules/%s", rel);
+    if (realpath(candidate, out) && strlen(out) < cap) return 1;
+    const char *paths = getenv("GREENSERVE_MODULE_PATH");
+    while (paths && *paths) {
+        const char *end = strchr(paths, ':');
+        size_t len = end ? (size_t)(end-paths) : strlen(paths);
+        if (len && len < sizeof base) {
+            memcpy(base, paths, len); base[len] = 0;
+            snprintf(candidate, sizeof candidate, "%s/%s", base, rel);
+            if (realpath(candidate, out) && strlen(out) < cap) return 1;
+        }
+        if (!end) break;
+        paths = end + 1;
+    }
+    return 0;
+}
+static char *read_script_source(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) || ftell(fp) < 0) { fclose(fp); return NULL; }
+    long size = ftell(fp);
+    rewind(fp);
+    char *src = malloc((size_t)size + 1);
+    if (!src) exit(2);
+    size_t got = fread(src, 1, (size_t)size, fp);
+    fclose(fp); src[got] = 0;
+    return src;
+}
+
+static void package_skip_ws(const char **p) {
+    while (**p && isspace((unsigned char)**p)) (*p)++;
+}
+static int package_read_string(const char **p, char *out, size_t cap) {
+    package_skip_ws(p);
+    if (**p != '"' || cap == 0) return 0;
+    (*p)++;
+    const char *end = strchr(*p, '"');
+    if (!end) return 0;
+    size_t n = (size_t)(end - *p);
+    if (n >= cap || memchr(*p, '\\', n)) return 0;
+    memcpy(out, *p, n);
+    out[n] = 0;
+    *p = end + 1;
+    return 1;
+}
+static int safe_package_name(const char *name) {
+    if (!name || !*name) return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        if (!(isalnum(*p) || *p == '_' || *p == '-')) return 0;
+    return 1;
+}
+static int native_module_path_exists(const char *name) {
+    char candidate[4096];
+    if (has_slash(name) || has_suffix(name, ".so")) return access(name, R_OK) == 0;
+    snprintf(candidate, sizeof candidate, "./%s.so", name);
+    if (access(candidate, R_OK) == 0) return 1;
+    snprintf(candidate, sizeof candidate, "./modules/%s.so", name);
+    if (access(candidate, R_OK) == 0) return 1;
+    snprintf(candidate, sizeof candidate, "%s.so", name);
+    if (access(candidate, R_OK) == 0) return 1;
+    snprintf(candidate, sizeof candidate, "/usr/local/lib/modules/%s.so", name);
+    if (access(candidate, R_OK) == 0) return 1;
+    const char *paths = getenv("GREENSERVE_MODULE_PATH");
+    while (paths && *paths) {
+        const char *end = strchr(paths, ':');
+        size_t len = end ? (size_t)(end - paths) : strlen(paths);
+        if (len && len + strlen(name) + 5 < sizeof candidate) {
+            memcpy(candidate, paths, len);
+            candidate[len] = '/';
+            snprintf(candidate + len + 1, sizeof candidate - len - 1, "%s.so", name);
+            if (access(candidate, R_OK) == 0) return 1;
+        }
+        if (!end) break;
+        paths = end + 1;
+    }
+    return 0;
+}
+static int native_module_loaded(GSVM *v, const char *name) {
+    for (size_t i = 0; i < v->module_count; i++)
+        if (v->modules[i].handle && !strcmp(v->modules[i].name, name)) return 1;
+    return 0;
+}
+static int run_one_install(const char *name, const char *version) {
+    char spec[256];
+    if (!safe_package_name(name)) return 0;
+    if (version && *version && strcmp(version, "*") != 0) {
+        for (const unsigned char *p = (const unsigned char *)version; *p; p++)
+            if (!(isalnum(*p) || *p == '.' || *p == '-' || *p == '+' || *p == '_')) return 0;
+        if (snprintf(spec, sizeof spec, "%s@%s", name, version) >= (int)sizeof spec) return 0;
+    } else {
+        if (snprintf(spec, sizeof spec, "%s", name) >= (int)sizeof spec) return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        execlp("one", "one", "install", spec, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 0;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+static int package_in_root(const char *root, const char *relative,
+                           char *out, size_t out_cap,
+                           char *package_dir, size_t package_cap) {
+    char dir[4096], manifest[4096], candidate[4096], canonical_dir[4096];
+    if (snprintf(dir, sizeof dir, "%s/%s", root, relative) >= (int)sizeof dir) return 0;
+    if (!realpath(dir, canonical_dir)) return 0;
+    if (snprintf(manifest, sizeof manifest, "%s/package.json", canonical_dir) >= (int)sizeof manifest) return 0;
+    char *json = read_script_source(manifest);
+    if (!json) return 0;
+    char main_file[1024] = "main.gsve";
+    const char *main_key = strstr(json, "\"main\"");
+    if (main_key) {
+        main_key = strchr(main_key, ':');
+        if (!main_key) { free(json); return 0; }
+        main_key++;
+        if (!package_read_string(&main_key, main_file, sizeof main_file)) {
+            free(json);
+            return 0;
+        }
+    }
+    free(json);
+    if (!*main_file || main_file[0] == '/' || strstr(main_file, "..")) return 0;
+    if (snprintf(candidate, sizeof candidate, "%s/%s", canonical_dir, main_file) >= (int)sizeof candidate) return 0;
+    if (!realpath(candidate, out) || strlen(out) >= out_cap || !has_suffix(out, ".gsve")) return 0;
+    if (strlen(canonical_dir) >= package_cap) return 0;
+    strcpy(package_dir, canonical_dir);
+    return 1;
+}
+static int resolve_installed_script_module(const char *name, char *out, size_t cap,
+                                           char *package_dir, size_t package_cap) {
+    char relative[2048], root[4096];
+    size_t n = strlen(name);
+    if (!n || n >= sizeof relative || has_slash(name) || has_suffix(name, ".gsve")) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (!(isalnum(ch) || ch == '_' || ch == '-' || ch == '.')) return 0;
+        if (ch == '.' && (i == 0 || i + 1 == n || name[i-1] == '.')) return 0;
+        relative[i] = ch == '.' ? '/' : (char)ch;
+    }
+    relative[n] = 0;
+    const char *defaults[] = {"./modules", "/usr/local/lib/modules"};
+    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
+        if (package_in_root(defaults[i], relative, out, cap, package_dir, package_cap)) return 1;
+    const char *paths = getenv("GREENSERVE_MODULE_PATH");
+    while (paths && *paths) {
+        const char *end = strchr(paths, ':');
+        size_t len = end ? (size_t)(end - paths) : strlen(paths);
+        if (len && len < sizeof root) {
+            memcpy(root, paths, len); root[len] = 0;
+            if (package_in_root(root, relative, out, cap, package_dir, package_cap)) return 1;
+        }
+        if (!end) break;
+        paths = end + 1;
+    }
+    return 0;
+}
+static int ensure_package_native_dependencies(GSVM *v, Frame *f, const char *package_dir) {
+    char manifest[4096];
+    if (snprintf(manifest, sizeof manifest, "%s/package.json", package_dir) >= (int)sizeof manifest) {
+        module_error(v, f, package_dir, "package manifest path is too long");
+        return 0;
+    }
+    char *json = read_script_source(manifest);
+    if (!json) {
+        module_error(v, f, package_dir, "installed GSVE package is missing package.json");
+        return 0;
+    }
+    const char *p = strstr(json, "\"nativeDependencies\"");
+    if (!p) { free(json); return 1; }
+    p = strchr(p, ':');
+    if (!p) { free(json); module_error(v, f, package_dir, "invalid nativeDependencies field in package.json"); return 0; }
+    p++;
+    package_skip_ws(&p);
+    if (*p != '{') { free(json); module_error(v, f, package_dir, "nativeDependencies must be a JSON object"); return 0; }
+    p++;
+    while (*p) {
+        char dependency[128], version[128] = "";
+        package_skip_ws(&p);
+        if (*p == '}') { p++; break; }
+        if (!package_read_string(&p, dependency, sizeof dependency)) {
+            free(json); module_error(v, f, package_dir, "invalid native dependency name in package.json"); return 0;
+        }
+        package_skip_ws(&p);
+        if (*p != ':') { free(json); module_error(v, f, package_dir, "expected ':' after native dependency name"); return 0; }
+        p++;
+        if (!package_read_string(&p, version, sizeof version)) {
+            free(json); module_error(v, f, package_dir, "native dependency versions must be JSON strings"); return 0;
+        }
+        if (!safe_package_name(dependency)) {
+            free(json); module_error(v, f, dependency, "unsafe native dependency name in package.json"); return 0;
+        }
+        if (!native_module_loaded(v, dependency) && !native_module_path_exists(dependency)) {
+            printf("[greenServeFE] Installing missing native dependency: %s\n", dependency);
+            if (!run_one_install(dependency, version)) {
+                free(json); module_error(v, f, dependency, "MacoraOne 'one install' failed or the 'one' command is unavailable"); return 0;
+            }
+            if (!native_module_path_exists(dependency)) {
+                free(json); module_error(v, f, dependency, "one install completed, but the native .so file is not on the module search path"); return 0;
+            }
+        }
+        package_skip_ws(&p);
+        if (*p == ',') { p++; continue; }
+        if (*p == '}') { p++; break; }
+        free(json); module_error(v, f, package_dir, "expected ',' or '}' in nativeDependencies"); return 0;
+    }
+    free(json);
+    return 1;
+}
+
+static void cache_script_module(GSVM *v, const char *path, GSValue value) {
+    if (v->module_count == v->module_capacity) {
+        size_t cap = v->module_capacity ? v->module_capacity * 2 : 8;
+        NativeModule *mods = realloc(v->modules, cap * sizeof *mods);
+        if (!mods) exit(2);
+        v->modules = mods; v->module_capacity = cap;
+    }
+    NativeModule *entry = &v->modules[v->module_count++];
+    entry->name = strdup(path);
+    if (!entry->name) exit(2);
+    entry->handle = NULL;
+    entry->value = gs_copy(value);
+}
+static int script_module_load(GSVM *v, Frame *f, const char *name, const char *resolved_path, const char *package_dir, GSValue *out) {
+    char path[4096];
+    if (resolved_path) {
+        if (snprintf(path, sizeof path, "%s", resolved_path) >= (int)sizeof path) return -1;
+    } else if (!resolve_script_module(f, name, path, sizeof path)) return -1;
+    for (size_t i=0; i<v->module_count; i++) {
+        if (!v->modules[i].handle && !strcmp(v->modules[i].name, path)) {
+            *out = gs_copy(v->modules[i].value);
+            return 1;
+        }
+    }
+    if (package_dir && !ensure_package_native_dependencies(v, f, package_dir)) return 0;
+    char *src = read_script_source(path);
+    if (!src) { module_error(v, f, name, "could not read the .gsve file"); return 0; }
+    TokenList tokens = lex_source(src);
+    int failed = 0;
+    for (size_t i=0; i<tokens.count; i++) if (tokens.items[i].type == TOK_ERROR) failed = 1;
+    Program program = {0};
+    GSCode *code = NULL;
+    if (!failed) { program = parse_program(&tokens); if (program.errors) failed = 1; }
+    free_tokens(&tokens);
+    if (!failed) { code = compile_program(&program); if (!code) failed = 1; }
+    free_program(&program);
+    if (failed) {
+        module_error(v, f, name, "the imported .gsve file has a syntax or compilation error");
+        if (code) code_release(code);
+        free(src); return 0;
+    }
+    free(code->name);
+    code->name = strdup(path);
+    if (!code->name) exit(2);
+    GSValue module = gs_object();
+    cache_script_module(v, path, module);
+    GSEnvironment *env = env_new(v->globals);
+    size_t stop = v->fp, stack_base = v->sp;
+    push_frame(v, code, env);
+    GSValue result = gs_null();
+    int rc = vm_execute(v, stop, &result);
+    while (v->fp > stop) {
+        Frame old = v->frames[--v->fp];
+        gsprof_leave_function();
+        env_release(old.env);
+    }
+    while (v->sp > stack_base) drop(popv(v));
+    if (result.type != V_NULL) drop(result);
+    if (!rc) {
+        for (GSBinding *b=env->bindings; b; b=b->next)
+            gs_object_set(&module, b->name, b->value);
+        for (size_t i=0; i<v->module_count; i++)
+            if (!v->modules[i].handle && !strcmp(v->modules[i].name, path)) {
+                drop(v->modules[i].value);
+                v->modules[i].value = gs_copy(module);
+                break;
+            }
+    }
+    env_release(env);
+    code_release(code);
+    free(src);
+    if (rc) { drop(module); return 0; }
+    *out = module;
+    return 1;
+}
+static int module_load(GSVM *v, Frame *f, const char *name, GSValue *out) {
+    if (has_suffix(name, ".gsve")) {
+        int rc = script_module_load(v, f, name, NULL, NULL, out);
+        if (rc < 0) module_error(v, f, name, "the explicitly named .gsve source module was not found");
+        return rc < 0 ? 0 : rc;
+    }
+    char package_path[4096], package_dir[4096];
+    if (resolve_installed_script_module(name, package_path, sizeof package_path,
+                                        package_dir, sizeof package_dir))
+        return script_module_load(v, f, name, package_path, package_dir, out);
+    return native_module_load(v, f, name, out);
+}
+
 /* Recursive value cloning keeps nested class defaults isolated between instances. */
 /* Performs the operation described by this helper and manages its VM values. */
 static GSValue clone_value_depth(GSValue value, unsigned depth) {
@@ -582,7 +922,7 @@ void vm_free(GSVM * v) {
     i++) {
         drop(v->modules[i] .value);
         free(v->modules[i] .name);
-        dlclose(v->modules[i] .handle);
+        if(v->modules[i] .handle) dlclose(v->modules[i] .handle);
     }
     free(v->modules);
     free(v->stack);
@@ -894,7 +1234,15 @@ static int vm_execute(GSVM * v, size_t stop_fp, GSValue * result) {
                 const char * n = gs_cstring(f->code->constants[in.arg]);
                 GSValue mod;
                 if( ! module_load(v, f, n, & mod)) return 1;
-                env_define(f->env, n, mod);
+                char *binding = strdup(n);
+                if (!binding) exit(2);
+                if (has_suffix(binding, ".gsve")) binding[strlen(binding) - 5] = 0;
+                else if (has_suffix(binding, ".so")) binding[strlen(binding) - 3] = 0;
+                char *base_name = strrchr(binding, '/');
+                if (base_name) memmove(binding, base_name + 1, strlen(base_name + 1) + 1);
+                for (char *ch = binding; *ch; ch++) if (*ch == '-' || *ch == '.') *ch = '_';
+                env_define(f->env, binding, mod);
+                free(binding);
                 drop(mod);
                 break;
             }

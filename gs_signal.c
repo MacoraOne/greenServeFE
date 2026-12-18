@@ -1,0 +1,32 @@
+#include "module.h"
+#include <math.h>
+#include <stdlib.h>
+#define LIM 4096
+static const GSNativeAPI *A;
+static int readv(GSValue x,double**p,size_t*n){if(x.type!=V_ARRAY)return 0;*n=A->array_count(x);if(!*n||*n>LIM)return 0;*p=malloc(*n*sizeof(double));if(!*p)return 0;for(size_t i=0;i<*n;i++){GSValue q=A->array_get(x,i);if(q.type!=V_NUMBER||!isfinite(A->number_value(q))){free(*p);*p=NULL;return 0;}(*p)[i]=A->number_value(q);}return 1;}
+static GSValue N(double x){return isfinite(x)?A->number(x):A->null();}
+static GSValue outarr(double*p,size_t n){GSValue a=A->array();for(size_t i=0;i<n;i++)A->array_push(&a,N(p[i]));return a;}
+static int scalar(GSValue*a,size_t n,size_t i,double*x){if(i>=n||a[i].type!=V_NUMBER)return 0;*x=A->number_value(a[i]);return isfinite(*x);}
+static GSValue info(GSValue*a,size_t n){(void)a;(void)n;GSValue o=A->object();A->object_set(&o,"name",A->string("gs_signal"));A->object_set(&o,"version",A->string("1.0.0"));A->object_set(&o,"max_samples",N(LIM));A->object_set(&o,"scope",A->string("discrete-time signals, waveform synthesis, convolution, filtering, DFT, spectrum, correlation and measurements"));return o;}
+static GSValue wave(GSValue*a,size_t n,int kind){double f,fs,d,amp=1;if(!scalar(a,n,0,&f)||!scalar(a,n,1,&fs)||!scalar(a,n,2,&d)||(n>3&&!scalar(a,n,3,&amp))||f<0||fs<=0||d<=0)return A->null();size_t z=(size_t)ceil(fs*d);if(!z||z>LIM)return A->null();double*p=malloc(z*sizeof(double));if(!p)return A->null();for(size_t i=0;i<z;i++){double q=fmod(f*i/fs,1);p[i]=kind==0?amp*sin(2*3.14159265358979323846*f*i/fs):kind==1?(sin(2*3.14159265358979323846*f*i/fs)>=0?amp:-amp):amp*(2*q-1);}GSValue o=outarr(p,z);free(p);return o;}
+static GSValue sine(GSValue*a,size_t n){return wave(a,n,0);}static GSValue square(GSValue*a,size_t n){return wave(a,n,1);}static GSValue saw(GSValue*a,size_t n){return wave(a,n,2);}
+#define READ1 double*p=NULL;size_t z=0;if(n<1||!readv(a[0],&p,&z))return A->null()
+static GSValue rms(GSValue*a,size_t n){READ1;double s=0;for(size_t i=0;i<z;i++)s+=p[i]*p[i];free(p);return N(sqrt(s/z));}
+static GSValue mean(GSValue*a,size_t n){READ1;double s=0;for(size_t i=0;i<z;i++)s+=p[i];free(p);return N(s/z);}
+static GSValue peak(GSValue*a,size_t n){READ1;double v=0;for(size_t i=0;i<z;i++)if(fabs(p[i])>v)v=fabs(p[i]);free(p);return N(v);}
+static GSValue ptp(GSValue*a,size_t n){READ1;double lo=p[0],hi=p[0];for(size_t i=1;i<z;i++){if(p[i]<lo)lo=p[i];if(p[i]>hi)hi=p[i];}free(p);return N(hi-lo);}
+static GSValue energy(GSValue*a,size_t n){READ1;double s=0;for(size_t i=0;i<z;i++)s+=p[i]*p[i];free(p);return N(s);}
+static GSValue normalize(GSValue*a,size_t n){READ1;double v=0;for(size_t i=0;i<z;i++)if(fabs(p[i])>v)v=fabs(p[i]);if(v==0){free(p);return A->null();}for(size_t i=0;i<z;i++)p[i]/=v;GSValue o=outarr(p,z);free(p);return o;}
+static GSValue moving(GSValue*a,size_t n){READ1;double w;if(!scalar(a,n,1,&w)||w<1||floor(w)!=w||w>(double)z){free(p);return A->null();}size_t k=(size_t)w,m=z-k+1;double*q=malloc(m*sizeof(double));if(!q){free(p);return A->null();}double s=0;for(size_t i=0;i<z;i++){s+=p[i];if(i>=k)s-=p[i-k];if(i+1>=k)q[i-k+1]=s/k;}GSValue o=outarr(q,m);free(p);free(q);return o;}
+static GSValue convolve(GSValue*a,size_t n){double*x=NULL,*y=NULL;size_t nx=0,ny=0;if(n<2||!readv(a[0],&x,&nx)||!readv(a[1],&y,&ny)||nx+ny-1>LIM){free(x);free(y);return A->null();}size_t z=nx+ny-1;double*q=calloc(z,sizeof(double));if(!q){free(x);free(y);return A->null();}for(size_t i=0;i<nx;i++)for(size_t j=0;j<ny;j++)q[i+j]+=x[i]*y[j];GSValue o=outarr(q,z);free(x);free(y);free(q);return o;}
+static GSValue correlation(GSValue*a,size_t n){double*x=NULL,*y=NULL;size_t nx=0,ny=0;if(n<2||!readv(a[0],&x,&nx)||!readv(a[1],&y,&ny)||nx!=ny){free(x);free(y);return A->null();}double mx=0,my=0;for(size_t i=0;i<nx;i++){mx+=x[i];my+=y[i];}mx/=nx;my/=ny;double xy=0,xx=0,yy=0;for(size_t i=0;i<nx;i++){double u=x[i]-mx,v=y[i]-my;xy+=u*v;xx+=u*u;yy+=v*v;}free(x);free(y);return xx>0&&yy>0?N(xy/sqrt(xx*yy)):A->null();}
+static GSValue dft(GSValue*a,size_t n){READ1;GSValue out=A->array();for(size_t k=0;k<=z/2;k++){double re=0,im=0;for(size_t t=0;t<z;t++){double ph=2*3.14159265358979323846*k*t/z;re+=p[t]*cos(ph);im-=p[t]*sin(ph);}GSValue row=A->object();A->object_set(&row,"real",N(re));A->object_set(&row,"imag",N(im));A->object_set(&row,"magnitude",N(hypot(re,im)));A->object_set(&row,"phase",N(atan2(im,re)));A->array_push(&out,row);}free(p);return out;}
+static GSValue spectrum(GSValue*a,size_t n){READ1;double fs=1;if(n>1&&!scalar(a,n,1,&fs)){free(p);return A->null();}if(fs<=0){free(p);return A->null();}GSValue out=A->array();for(size_t k=0;k<=z/2;k++){double re=0,im=0;for(size_t t=0;t<z;t++){double ph=2*3.14159265358979323846*k*t/z;re+=p[t]*cos(ph);im-=p[t]*sin(ph);}GSValue row=A->object();A->object_set(&row,"frequency_hz",N((double)k*fs/z));A->object_set(&row,"magnitude",N(hypot(re,im)/z));A->array_push(&out,row);}free(p);return out;}
+static GSValue derivative(GSValue*a,size_t n){READ1;double fs=1;if(n>1&&!scalar(a,n,1,&fs)){free(p);return A->null();}if(fs<=0||z<2){free(p);return A->null();}double*q=malloc(z*sizeof(double));if(!q){free(p);return A->null();}q[0]=(p[1]-p[0])*fs;for(size_t i=1;i+1<z;i++)q[i]=(p[i+1]-p[i-1])*fs/2;q[z-1]=(p[z-1]-p[z-2])*fs;GSValue o=outarr(q,z);free(p);free(q);return o;}
+static GSValue integral(GSValue*a,size_t n){READ1;double fs;if(!scalar(a,n,1,&fs)||fs<=0){free(p);return A->null();}double*q=malloc(z*sizeof(double));if(!q){free(p);return A->null();}q[0]=0;for(size_t i=1;i<z;i++)q[i]=q[i-1]+(p[i]+p[i-1])/(2*fs);GSValue o=outarr(q,z);free(p);free(q);return o;}
+static GSValue lowpass(GSValue*a,size_t n){READ1;double fc,fs;if(!scalar(a,n,1,&fc)||!scalar(a,n,2,&fs)||fc<=0||fs<=0||fc>=fs/2){free(p);return A->null();}double dt=1/fs,rc=1/(2*3.14159265358979323846*fc),alpha=dt/(rc+dt);for(size_t i=1;i<z;i++)p[i]=p[i-1]+alpha*(p[i]-p[i-1]);GSValue o=outarr(p,z);free(p);return o;}
+GSValue greenServeFE_module_init(const GSNativeAPI*a){if(!a||a->abi_version!=GSFE_MODULE_ABI_VERSION)return (GSValue){0};A=a;GSValue m=A->object();
+#define R(k,f) A->object_set(&m,k,A->native(f))
+R("info",info);R("sine",sine);R("square",square);R("sawtooth",saw);R("rms",rms);R("mean",mean);R("peak",peak);R("peak_to_peak",ptp);R("energy",energy);R("normalize",normalize);R("moving_average",moving);R("convolve",convolve);R("correlation",correlation);R("dft",dft);R("spectrum",spectrum);R("derivative",derivative);R("integral",integral);R("lowpass_rc",lowpass);
+#undef R
+return m;}

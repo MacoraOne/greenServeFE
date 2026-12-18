@@ -48,6 +48,63 @@ static Token * expect(TokenType t, const char * m) {
 static char * dupstr(const char * s) {
     return s ?strdup(s): NULL;
 }
+/* Read either a quoted path or an import name/path up to its statement delimiter.
+   This keeps local paths explicit while allowing extensionless installed package names. */
+static char *parse_import_module_name(const char *message, int stop_at_import) {
+    if (check(TOK_STRING)) {
+        Token *path = advance_tok();
+        size_t n = strlen(path->lexeme);
+        if (n >= 3 && !strcmp(path->lexeme + n - 3, ".so")) {
+            fprintf(stderr, C_RED "I found a syntax problem" C_RESET " " C_DIM "[PAR001]" C_RESET " at %d:%d\n", path->line, path->column);
+            fprintf(stderr, "  " C_YELLOW "What I expected:" C_RESET " native modules must be imported without the '.so' extension\n");
+            errors++;
+            return dupstr("");
+        }
+        return dupstr(path->lexeme);
+    }
+    if (!(check(TOK_IDENTIFIER) || check(TOK_DOT) || check(TOK_SLASH))) {
+        error_here(message);
+        return dupstr("");
+    }
+    size_t cap = 64, length = 0;
+    char *name = malloc(cap);
+    if (!name) exit(2);
+    while (!check(TOK_EOF) && !check(TOK_SEMICOLON) &&
+           !(stop_at_import && check(TOK_IMPORT))) {
+        Token *part = cur();
+        if (!(part->type == TOK_IDENTIFIER || part->type == TOK_NUMBER ||
+              part->type == TOK_DOT || part->type == TOK_SLASH ||
+              part->type == TOK_MINUS || part->type == TOK_COLON)) {
+            error_here("expected a module name or source-file path");
+            free(name);
+            return dupstr("");
+        }
+        advance_tok();
+        size_t n = strlen(part->lexeme);
+        if (length + n + 1 > cap) {
+            while (length + n + 1 > cap) cap *= 2;
+            char *grown = realloc(name, cap);
+            if (!grown) exit(2);
+            name = grown;
+        }
+        memcpy(name + length, part->lexeme, n);
+        length += n;
+        name[length] = '\0';
+    }
+    if (!length) {
+        error_here(message);
+        free(name);
+        return dupstr("");
+    }
+    if (length >= 3 && !strcmp(name + length - 3, ".so")) {
+        fprintf(stderr, C_RED "I found a syntax problem" C_RESET " " C_DIM "[PAR001]" C_RESET " at %d:%d\n", cur()->line, cur()->column);
+        fprintf(stderr, "  " C_YELLOW "What I expected:" C_RESET " native modules must be imported without the '.so' extension\n");
+        errors++;
+        free(name);
+        return dupstr("");
+    }
+    return name;
+}
 /* Allocate and initialize an expression node, including its source location. */
 static Expr * expr_new(ExprType t, Token * tok) {
     Expr * e = calloc(1, sizeof ( * e));
@@ -421,17 +478,16 @@ static Stmt * parse_statement(void) {
         return s;
     }
     if (match(TOK_IMPORT)) {
-        Token * m = expect(TOK_IDENTIFIER, "expected module name after import");
         Stmt * s = stmt_new(ST_IMPORT, t);
-        s->as.import_stmt.module = dupstr(m ?m->lexeme: "");
+        s->as.import_stmt.module = parse_import_module_name("expected module name after import", 0);
         expect(TOK_SEMICOLON, "expected ';'");
         return s;
     }
     if (match(TOK_FROM)) {
-        Token * m = expect(TOK_IDENTIFIER, "expected module name after from");
+        char *module = parse_import_module_name("expected module name after from", 1);
         expect(TOK_IMPORT, "expected import");
         Stmt * s = stmt_new(ST_FROM_IMPORT, t);
-        s->as.from_import.module = dupstr(m ?m->lexeme: "");
+        s->as.from_import.module = module;
         while (!check(TOK_SEMICOLON) && !check(TOK_EOF)) {
             Token * n = expect(TOK_IDENTIFIER, "expected imported name");
             if (n) {
