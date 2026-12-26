@@ -20,6 +20,7 @@ typedef enum {
     OP_LOAD_CONST,
     OP_LOAD_NAME,
     OP_STORE_NAME,
+    OP_DEFINE_NAME,
     OP_POP_TOP,
 
     /* Unary, arithmetic, comparison, and logical operations. */
