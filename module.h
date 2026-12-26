@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "value.h"
+#include "memory_api.h"
 
 #define GSFE_MODULE_ABI_VERSION 1u
 #define GSFE_MODULE_INIT_SYMBOL "greenServeFE_module_init"
@@ -34,6 +35,9 @@ typedef struct GSNativeAPI {
     void (*print)(FILE *, GSValue);
     void *context;
     int (*call)(void *, GSValue, GSValue *, size_t, GSValue *);
+
+    /* Versioned optional extension; appended after the ABI v1 prefix. */
+    GSMemoryAPI memory;
 } GSNativeAPI;
 
 typedef GSValue (*GSModuleInit)(const GSNativeAPI *api);
