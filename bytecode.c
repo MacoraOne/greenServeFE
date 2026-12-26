@@ -178,7 +178,7 @@ void code_patch(GSCode *c, int at, int arg) {
  */
 const char *op_name(GSOp o) {
     static const char *n[] = {
-        "NOP", "LOAD_CONST", "LOAD_NAME", "STORE_NAME", "POP_TOP",
+        "NOP", "LOAD_CONST", "LOAD_NAME", "STORE_NAME", "DEFINE_NAME", "POP_TOP",
         "ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "NOT",
         "EQ", "NE", "LT", "LE", "GT", "GE", "AND", "OR",
         "JUMP", "JUMP_IF_FALSE", "JUMP_IF_TRUE", "CALL", "RETURN",
