@@ -259,7 +259,7 @@ case ST_EXPR:
         /* Variable definition. */
 case ST_DEFINE:
         expr(c, s->as.define.value);
-        emit(c, OP_STORE_NAME, code_add_name(c->code, s->as.define.name), s->line);
+        emit(c, OP_DEFINE_NAME, code_add_name(c->code, s->as.define.name), s->line);
         emit(c, OP_POP_TOP, 0, s->line);
         break;
         /* Conditional branch. */
