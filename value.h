@@ -62,7 +62,7 @@ struct GSValue {
         /* V_STRING: owned character buffer and its reference count. */
         struct {
             char* data;
-            size_t refs;
+            size_t *refs;
         } string;
 
         GSArray* array;    /* V_ARRAY: pointer to array storage. */
@@ -172,6 +172,11 @@ GSValue gs_iterator(GSValue);
 
 /* Retain or release the resources referenced by a value. */
 void gs_retain(GSValue);
+size_t gs_collect_cycles(void);
+size_t gs_memory_tracked_count(void);
+void *gs_memory_allocate(size_t);
+void *gs_memory_reallocate(void *, size_t);
+void gs_memory_deallocate(void *);
 void gs_release(GSValue);
 
 /* Create a value copy according to the runtime's copy semantics. */
@@ -221,6 +226,7 @@ GSEnvironment*env_new(GSEnvironment*);
 /* Manage the environment's shared ownership. */
 void env_retain(GSEnvironment*);
 void env_release(GSEnvironment*);
+void env_clear(GSEnvironment*);
 
 /* Define a local binding, update an existing binding, or look up a name. */
 void env_define(GSEnvironment*, const char*, GSValue);

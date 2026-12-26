@@ -27,6 +27,8 @@ typedef struct {
     GSValue value;
 }
 NativeModule;
+typedef struct GSMemoryRoot { GSValue *value; struct GSMemoryRoot *next; } GSMemoryRoot;
+
 /* Runtime state: operand stack, call frames, globals, loaded modules, and diagnostics. */
 struct GSVM {
     GSValue * stack;
@@ -36,12 +38,63 @@ struct GSVM {
     GSEnvironment * globals;
     NativeModule * modules;
     size_t module_count, module_capacity;
+    GSMemoryRoot *memory_roots;
     int errors, trace;
+    size_t gc_instruction_ticks;
 };
 /* Performs the operation described by this helper and manages its VM values. */
+static int memory_visit_environment(GSEnvironment *env,GSMemoryValueVisitor visitor,void *user_data) {
+    for(GSEnvironment*e=env;e;e=e->parent)
+        for(GSBinding*b=e->bindings;b;b=b->next)
+            if(visitor(b->value,user_data))return 1;
+    return 0;
+}
+static int memory_visit_code(GSCode*code,GSMemoryValueVisitor visitor,void*user_data) {
+    if(!code)return 0;
+    for(size_t i=0;i<code->const_count;i++)if(visitor(code->constants[i],user_data))return 1;
+    for(size_t i=0;i<code->child_count;i++)if(memory_visit_code(code->children[i],visitor,user_data))return 1;
+    return 0;
+}
+static int memory_visit_roots(void*context,GSMemoryValueVisitor visitor,void*user_data) {
+    GSVM*v=context;if(!v||!visitor)return 0;
+    for(size_t i=0;i<v->sp;i++)if(visitor(v->stack[i],user_data))return 1;
+    if(memory_visit_environment(v->globals,visitor,user_data))return 1;
+    for(size_t i=0;i<v->fp;i++){
+        if(memory_visit_environment(v->frames[i].env,visitor,user_data))return 1;
+        if(memory_visit_code(v->frames[i].code,visitor,user_data))return 1;
+    }
+    for(size_t i=0;i<v->module_count;i++)if(visitor(v->modules[i].value,user_data))return 1;
+    for(GSMemoryRoot*r=v->memory_roots;r;r=r->next)if(r->value&&visitor(*r->value,user_data))return 1;
+    return 0;
+}
+static int memory_visit_references(GSValue value,GSMemoryValueVisitor visitor,void*user_data) {
+    if(!visitor)return 0;
+    switch(value.type){
+        case V_ARRAY: if(value.as.array)for(size_t i=0;i<value.as.array->count;i++)if(visitor(value.as.array->items[i],user_data))return 1;break;
+        case V_OBJECT: if(value.as.object)for(size_t i=0;i<value.as.object->count;i++)if(visitor(value.as.object->items[i].value,user_data))return 1;break;
+        case V_ITER: if(value.as.iter&&visitor(value.as.iter->iterable,user_data))return 1;break;
+        case V_FUNCTION:
+            if(memory_visit_environment(value.as.function.closure,visitor,user_data))return 1;
+            if(memory_visit_code(value.as.function.code,visitor,user_data))return 1;
+            break;
+        default:break;
+    }
+    return 0;
+}
+static void *memory_register_root(void*context,GSValue*value) {
+    GSVM*v=context;if(!v||!value)return NULL;
+    GSMemoryRoot*r=malloc(sizeof*r);if(!r)return NULL;
+    r->value=value;r->next=v->memory_roots;v->memory_roots=r;return r;
+}
+static void memory_unregister_root(void*context,void*handle) {
+    GSVM*v=context;if(!v||!handle)return;
+    GSMemoryRoot**link=&v->memory_roots;
+    while(*link){if(*link==(GSMemoryRoot*)handle){GSMemoryRoot*r=*link;*link=r->next;free(r);return;}link=&(*link)->next;}
+}
 static int vm_call(void * context, GSValue function, GSValue * args, size_t argc, GSValue * out);
 static void push_frame(GSVM *, GSCode *, GSEnvironment *);
 static int vm_execute(GSVM *, size_t, GSValue *);
+
 /* Performs the operation described by this helper and manages its VM values. */
 static void push(GSVM * v, GSValue x) {
     if(v->sp == v->stack_cap) {
@@ -348,7 +401,17 @@ static int native_module_load(GSVM * v, Frame * f, const char * name, GSValue * 
         return 0;
     }
     GSNativeAPI native_api = {
-        GSFE_MODULE_ABI_VERSION, gs_null, gs_number, gs_bool, gs_string, gs_object, gs_array, gs_native, gs_copy, gs_retain, gs_release, gs_array_push, gs_array_count, gs_array_get, gs_array_set, gs_object_count, gs_object_key, gs_object_set, gs_object_get, gs_cstring, gs_truthy, gs_number_value, gs_print, v, vm_call
+        GSFE_MODULE_ABI_VERSION, gs_null, gs_number, gs_bool, gs_string,
+        gs_object, gs_array, gs_native, gs_copy, gs_retain, gs_release,
+        gs_array_push, gs_array_count, gs_array_get, gs_array_set,
+        gs_object_count, gs_object_key, gs_object_set, gs_object_get,
+        gs_cstring, gs_truthy, gs_number_value, gs_print, v, vm_call,
+        { GSFE_MEMORY_API_VERSION, sizeof(GSMemoryAPI), v,
+          memory_visit_roots, memory_visit_references,
+          memory_register_root, memory_unregister_root,
+          gs_copy, gs_retain, gs_release,
+          gs_collect_cycles, gs_memory_tracked_count,
+          gs_memory_allocate, gs_memory_reallocate, gs_memory_deallocate }
     };
     GSValue module = init(& native_api);
     if(module.type != V_OBJECT) {
@@ -859,6 +922,14 @@ static GSValue native_merge(GSValue * a, size_t n) {
     }
     return gs_copy(a[0]);
 }
+static GSValue native_gc_collect(GSValue *a, size_t n) {
+    (void)a; (void)n;
+    return gs_number((double)gs_collect_cycles());
+}
+static GSValue native_memory_count(GSValue *a, size_t n) {
+    (void)a; (void)n;
+    return gs_number((double)gs_memory_tracked_count());
+}
 /* Performs the operation described by this helper and manages its VM values. */
 static void install(GSEnvironment * g) {
     GSValue v = gs_native(native_class);
@@ -898,6 +969,10 @@ static void install(GSEnvironment * g) {
     env_define(g, "values", v);
     v = gs_native(native_contains);
     env_define(g, "contains", v);
+    v = gs_native(native_gc_collect);
+    env_define(g, "gc_collect", v);
+    v = gs_native(native_memory_count);
+    env_define(g, "memory_count", v);
 }
 GSVM * vm_new(void) {
     GSVM * v = calloc(1, sizeof * v);
@@ -913,9 +988,9 @@ GSVM * vm_new(void) {
 void vm_free(GSVM * v) {
     if( ! v) return;
     while(v->sp) drop(popv(v));
-    for(size_t i = 0;
-    i < v->fp;
-    i++) env_release(v->frames[i] .env);
+    for(size_t i=0;i<v->fp;i++) env_clear(v->frames[i].env);
+    env_clear(v->globals);
+    for(size_t i=0;i<v->fp;i++) env_release(v->frames[i].env);
     env_release(v->globals);
     for(size_t i = 0;
     i < v->module_count;
@@ -925,6 +1000,13 @@ void vm_free(GSVM * v) {
         if(v->modules[i] .handle) dlclose(v->modules[i] .handle);
     }
     free(v->modules);
+    while(v->memory_roots) {
+        GSMemoryRoot *next=v->memory_roots->next;
+        free(v->memory_roots);
+        v->memory_roots=next;
+    }
+    /* Collect array/object/iterator cycles after VM roots are released. */
+    gs_collect_cycles();
     free(v->stack);
     free(v->frames);
     free(v);
@@ -1044,6 +1126,8 @@ static int vm_execute(GSVM * v, size_t stop_fp, GSValue * result) {
             return 1;
         }
         GSInstr in = f->code->code[f->ip++];
+        if ((++v->gc_instruction_ticks & 4095u) == 0 && gs_memory_tracked_count() >= 128)
+            (void)gs_collect_cycles();
         gsprof_record_instruction(f->code, (GSOp) in.op, in.line, v->sp, v->fp);
         if(in.op == OP_CALL) gsprof_record_call();
         if(v->trace) printf(C_DIM "[%s %04zu] %-18s line=%d arg=%d" C_RESET "\n", f->code->name, f->ip - 1, op_name((GSOp) in.op), in.line, in.arg);
@@ -1060,6 +1144,14 @@ static int vm_execute(GSVM * v, size_t stop_fp, GSValue * result) {
                     return 1;
                 }
                 push(v, x);
+                break;
+            }
+            case OP_DEFINE_NAME : {
+                if( ! v->sp) {
+                    runtime(v, f, "stack underflow in define");
+                    break;
+                }
+                env_define(f->env, f->code->names[in.arg], v->stack[v->sp - 1]);
                 break;
             }
             case OP_STORE_NAME : {

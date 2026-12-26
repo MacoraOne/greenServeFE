@@ -43,7 +43,7 @@ bytecode.o: bytecode.c bytecode.h value.h
 compiler.o: compiler.c compiler.h parser.h bytecode.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-vm.o: vm.c vm.h bytecode.h value.h lexer.h module.h
+vm.o: vm.c vm.h bytecode.h value.h lexer.h parser.h compiler.h module.h memory_api.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 %.o: %.c
