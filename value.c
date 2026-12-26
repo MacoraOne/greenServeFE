@@ -4,6 +4,14 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct GSContainerNode { int type; void *ptr; size_t incoming; int marked; struct GSContainerNode *next; } GSContainerNode;
+#define GS_GC_ENV 100
+static GSContainerNode *gs_containers;
+static int gs_sweeping;
+static void gs_track_container(int type, void *ptr);
+static void gs_untrack_container(int type, void *ptr);
+static GSContainerNode *gs_find_container(int type, void *ptr);
 /* Duplicate a C string and stop on allocation failure. */
 static char * sd(const char * s) {
     char * p = strdup(s ? s:"");
@@ -47,7 +55,9 @@ GSValue gs_string(const char * s) {
         .type = V_STRING
     };
     v.as.string.data = sd(s);
-    v.as.string.refs = 1;
+    v.as.string.refs = malloc(sizeof *v.as.string.refs);
+    if (!v.as.string.refs) exit(2);
+    *v.as.string.refs = 1;
     return v;
 }
 /* Allocate an empty reference-counted array. */
@@ -58,6 +68,7 @@ GSValue gs_array(void) {
     v.as.array = calloc(1, sizeof * v.as.array);
     if (!v.as.array)exit(2);
     v.as.array->refs = 1;
+    gs_track_container(V_ARRAY, v.as.array);
     return v;
 }
 /* Allocate an empty reference-counted object. */
@@ -68,6 +79,7 @@ GSValue gs_object(void) {
     v.as.object = calloc(1, sizeof * v.as.object);
     if (!v.as.object)exit(2);
     v.as.object->refs = 1;
+    gs_track_container(V_OBJECT, v.as.object);
     return v;
 }
 /* Wrap a native C callback in a runtime value. */
@@ -85,6 +97,7 @@ GSValue gs_iterator(GSValue v) {
     if (!x.as.iter)exit(2);
     x.as.iter->refs = 1;
     x.as.iter->iterable = gs_copy(v);
+    gs_track_container(V_ITER, x.as.iter);
     return x;
 }
 /* Create a function value retaining bytecode and its closure. */
@@ -101,7 +114,8 @@ GSValue gs_function(GSCode * c, GSEnvironment * e) {
 /* Increase ownership references for heap-backed values. */
 void gs_retain(GSValue v) {
     switch (v.type) {
-        case V_STRING:break;
+        case V_STRING:if(v.as.string.refs)(*v.as.string.refs)++;
+        break;
         case V_ARRAY:v.as.array->refs++;
         break;
         case V_OBJECT:v.as.object->refs++;
@@ -117,14 +131,19 @@ void gs_retain(GSValue v) {
 /* Release a value and recursively free data at the final reference. */
 void gs_release(GSValue v) {
     switch (v.type) {
-        case V_STRING:break;
-        case V_ARRAY:if (--v.as.array->refs == 0) {
+        case V_STRING:if (v.as.string.data && v.as.string.refs && --(*v.as.string.refs) == 0) { free(v.as.string.data); free(v.as.string.refs); }
+        break;
+        case V_ARRAY:if (gs_sweeping) { GSContainerNode *n=gs_find_container(V_ARRAY,v.as.array); if(n&&n->marked&&v.as.array->refs)v.as.array->refs--; break; }
+        if (--v.as.array->refs == 0) {
+            gs_untrack_container(V_ARRAY, v.as.array);
             for (size_t i = 0; i < v.as.array->count; i++)gs_release(v.as.array->items[i]);
             free(v.as.array->items);
             free(v.as.array);
         }
         break;
-        case V_OBJECT:if (--v.as.object->refs == 0) {
+        case V_OBJECT:if (gs_sweeping) { GSContainerNode *n=gs_find_container(V_OBJECT,v.as.object); if(n&&n->marked&&v.as.object->refs)v.as.object->refs--; break; }
+        if (--v.as.object->refs == 0) {
+            gs_untrack_container(V_OBJECT, v.as.object);
             for (size_t i = 0; i < v.as.object->count; i++) {
                 free(v.as.object->items[i].key);
                 gs_release(v.as.object->items[i].value);
@@ -136,10 +155,8 @@ void gs_release(GSValue v) {
         case V_FUNCTION:code_release(v.as.function.code);
         env_release(v.as.function.closure);
         break;
-        case V_ITER:if (--v.as.iter->refs == 0) {
-            gs_release(v.as.iter->iterable);
-            free(v.as.iter);
-        }
+        case V_ITER:if (gs_sweeping) { GSContainerNode *n=gs_find_container(V_ITER,v.as.iter); if(n&&n->marked&&v.as.iter->refs)v.as.iter->refs--; break; }
+        if (--v.as.iter->refs == 0) { gs_untrack_container(V_ITER,v.as.iter); gs_release(v.as.iter->iterable); free(v.as.iter); }
         break;
         default:break;
     }
@@ -259,6 +276,7 @@ GSEnvironment * env_new(GSEnvironment * p) {
     GSEnvironment * e = calloc(1, sizeof * e);
     if (!e)exit(2);
     e->refs = 1;
+    gs_track_container(GS_GC_ENV, e);
     e->parent = p;
     if (p)env_retain(p);
     return e;
@@ -268,16 +286,18 @@ void env_retain(GSEnvironment * e) {
     if (e)e->refs++;
 }
 /* Free bindings and release the parent when the scope is unreferenced. */
+void env_clear(GSEnvironment *e) {
+    if(!e)return;
+    GSBinding*b=e->bindings;e->bindings=NULL;
+    while(b){GSBinding*next=b->next;free(b->name);gs_release(b->value);free(b);b=next;}
+}
 void env_release(GSEnvironment * e) {
-    if (!e || --e->refs)return;
+    if (!e) return;
+    if (gs_sweeping) { GSContainerNode *n=gs_find_container(GS_GC_ENV,e); if(n&&n->marked&&e->refs)e->refs--; return; }
+    if (--e->refs)return;
+    gs_untrack_container(GS_GC_ENV, e);
     GSEnvironment * p = e->parent;
-    for (GSBinding * b = e->bindings; b; ) {
-        GSBinding * n = b->next;
-        free(b->name);
-        gs_release(b->value);
-        free(b);
-        b = n;
-    }
+    env_clear(e);
     free(e);
     env_release(p);
 }
@@ -393,11 +413,8 @@ GSValue gs_binary(int op, GSValue a, GSValue b) {
         char * s = malloc(n);
         if (!s)exit(2);
         snprintf(s, n, "%s%s", x, y);
-        GSValue v =  {
-            .type = V_STRING, .as.string =  {
-                s, 1
-            }
-        };
+        GSValue v = gs_string(s);
+        free(s);
         return v;
     }
     double x = gs_number_value(a), y = gs_number_value(b);
@@ -410,3 +427,94 @@ GSValue gs_binary(int op, GSValue a, GSValue b) {
         default:return gs_null();
     }
 }
+
+
+static void gs_track_container(int type, void *ptr) {
+    GSContainerNode *n=malloc(sizeof *n); if(!n) abort();
+    n->type=type;n->ptr=ptr;n->incoming=0;n->marked=0;n->next=gs_containers;gs_containers=n;
+    static size_t allocations_since_collection;
+    if (++allocations_since_collection >= 256) { allocations_since_collection=0; (void)gs_collect_cycles(); }
+}
+static GSContainerNode *gs_find_container(int type, void *ptr) {
+    for(GSContainerNode*n=gs_containers;n;n=n->next)if(n->type==type&&n->ptr==ptr)return n;
+    return NULL;
+}
+static void gs_untrack_container(int type, void *ptr) {
+    GSContainerNode**link=&gs_containers;
+    while(*link){GSContainerNode*n=*link;if(n->type==type&&n->ptr==ptr){*link=n->next;free(n);return;}link=&n->next;}
+}
+static void gs_gc_env_edge(GSEnvironment *env,int mark,int*changed) {
+    if(!env)return;
+    GSContainerNode*n=gs_find_container(GS_GC_ENV,env);if(!n)return;
+    if(mark){if(!n->marked){n->marked=1;*changed=1;}}else n->incoming++;
+}
+static void gs_gc_edge(GSValue v,int mark,int*changed) {
+    void*p=NULL;int type=0;
+    if(v.type==V_ARRAY){p=v.as.array;type=V_ARRAY;}
+    else if(v.type==V_OBJECT){p=v.as.object;type=V_OBJECT;}
+    else if(v.type==V_ITER){p=v.as.iter;type=V_ITER;}
+    else if(v.type==V_FUNCTION){p=v.as.function.closure;type=GS_GC_ENV;}
+    else return;
+    GSContainerNode*n=gs_find_container(type,p);if(!n)return;
+    if(mark){if(!n->marked){n->marked=1;*changed=1;}}else n->incoming++;
+}
+static void gs_gc_visit(GSContainerNode*n,int mark,int*changed) {
+    if(n->type==V_ARRAY){GSArray*a=n->ptr;for(size_t i=0;i<a->count;i++)gs_gc_edge(a->items[i],mark,changed);}
+    else if(n->type==V_OBJECT){GSObject*o=n->ptr;for(size_t i=0;i<o->count;i++)gs_gc_edge(o->items[i].value,mark,changed);}
+    else if(n->type==V_ITER)gs_gc_edge(((GSIterator*)n->ptr)->iterable,mark,changed);
+    else {
+        GSEnvironment*e=n->ptr;
+        gs_gc_env_edge(e->parent,mark,changed);
+        for(GSBinding*b=e->bindings;b;b=b->next)gs_gc_edge(b->value,mark,changed);
+    }
+}
+static size_t gs_gc_refs(GSContainerNode*n) {
+    if(n->type==V_ARRAY)return ((GSArray*)n->ptr)->refs;
+    if(n->type==V_OBJECT)return ((GSObject*)n->ptr)->refs;
+    if(n->type==V_ITER)return ((GSIterator*)n->ptr)->refs;
+    return ((GSEnvironment*)n->ptr)->refs;
+}
+static void gs_gc_release_edges(GSContainerNode*n) {
+    if(n->type==V_ARRAY){GSArray*a=n->ptr;for(size_t i=0;i<a->count;i++)gs_release(a->items[i]);}
+    else if(n->type==V_OBJECT){GSObject*o=n->ptr;for(size_t i=0;i<o->count;i++)gs_release(o->items[i].value);}
+    else if(n->type==V_ITER)gs_release(((GSIterator*)n->ptr)->iterable);
+    else {
+        GSEnvironment*e=n->ptr;
+        if(e->parent)env_release(e->parent);
+        for(GSBinding*b=e->bindings;b;b=b->next)gs_release(b->value);
+    }
+}
+/* Trial-deletion collector for cyclic arrays, objects, iterators and lexical
+   environments. External references seed marking; unreachable cycles sweep. */
+size_t gs_collect_cycles(void) {
+    if(gs_sweeping)return 0;
+    for(GSContainerNode*n=gs_containers;n;n=n->next){n->incoming=0;n->marked=0;}
+    for(GSContainerNode*n=gs_containers;n;n=n->next)gs_gc_visit(n,0,NULL);
+    for(GSContainerNode*n=gs_containers;n;n=n->next)
+        if(gs_gc_refs(n)>n->incoming)n->marked=1;
+    int changed=1;
+    while(changed){changed=0;for(GSContainerNode*n=gs_containers;n;n=n->next)if(n->marked)gs_gc_visit(n,1,&changed);}
+    size_t collected=0;gs_sweeping=1;
+    for(GSContainerNode*n=gs_containers;n;n=n->next)if(!n->marked)gs_gc_release_edges(n);
+    GSContainerNode**link=&gs_containers;
+    while(*link){
+        GSContainerNode*n=*link;
+        if(n->marked){link=&n->next;continue;}
+        *link=n->next;
+        if(n->type==V_ARRAY){GSArray*a=n->ptr;free(a->items);free(a);}
+        else if(n->type==V_OBJECT){GSObject*o=n->ptr;for(size_t i=0;i<o->count;i++)free(o->items[i].key);free(o->items);free(o);}
+        else if(n->type==V_ITER)free(n->ptr);
+        else {
+            GSEnvironment*e=n->ptr;
+            GSBinding*b=e->bindings;
+            while(b){GSBinding*next=b->next;free(b->name);free(b);b=next;}
+            free(e);
+        }
+        free(n);collected++;
+    }
+    gs_sweeping=0;return collected;
+}
+size_t gs_memory_tracked_count(void){size_t n=0;for(GSContainerNode*x=gs_containers;x;x=x->next)n++;return n;}
+void *gs_memory_allocate(size_t n){return malloc(n?n:1);}
+void *gs_memory_reallocate(void*p,size_t n){return realloc(p,n?n:1);}
+void gs_memory_deallocate(void*p){free(p);}
