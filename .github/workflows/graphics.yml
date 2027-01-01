@@ -1,0 +1,27 @@
+name: Build graphics module
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'graphics.c'
+      - '.github/workflows/graphics.yml'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libsdl2-dev libsdl2-ttf-dev pkg-config zip
+      - name: Compile and verify ABI
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. $(pkg-config --cflags sdl2 SDL2_ttf) -o dist/graphics.so graphics.c $(pkg-config --libs sdl2 SDL2_ttf)
+          nm -D dist/graphics.so | grep greenServeFE_module_init
+          cp graphics.c module.h value.h dist/
+          (cd dist && zip -j graphics-linux-x86_64.zip graphics.so graphics.c module.h value.h && sha256sum graphics.so graphics-linux-x86_64.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graphics-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

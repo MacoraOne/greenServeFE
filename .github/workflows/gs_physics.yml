@@ -1,0 +1,82 @@
+name: Build gs_physics module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux x86_64 module
+    runs-on: ubuntu-latest
+    env:
+      MODULE_NAME: gs_physics
+      MODULE_VERSION: 1.0.1
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Validate source and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "${MODULE_NAME}.c"
+          test -s module.h
+          test -s value.h
+          grep -Fq '"version","'${MODULE_VERSION}'"' "${MODULE_NAME}.c"
+          command -v cc
+          command -v nm
+          command -v readelf
+          command -v zip
+          test "$(uname -m)" = "x86_64"
+
+      - name: Compile and verify shared module
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o "dist/${MODULE_NAME}.so" "${MODULE_NAME}.c" -lm
+          nm -D "dist/${MODULE_NAME}.so" | grep -q 'greenServeFE_module_init'
+          readelf -Ws "dist/${MODULE_NAME}.so" | grep -q 'greenServeFE_module_init'
+          test -s "dist/${MODULE_NAME}.so"
+          file "dist/${MODULE_NAME}.so"
+
+      - name: Package source, ABI headers, and build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "${MODULE_NAME}.c" module.h value.h dist/
+          {
+            printf 'module=%s\n' "${MODULE_NAME}"
+            printf 'version=%s\n' "${MODULE_VERSION}"
+            printf 'platform=Linux x86_64\n'
+            printf 'commit=%s\n' "${GITHUB_SHA}"
+            printf 'compiler=%s\n' "$(cc --version | head -n 1)"
+          } > dist/BUILD-INFO.txt
+          (
+            cd dist
+            zip -j "${MODULE_NAME}-linux-x86_64.zip" "${MODULE_NAME}.so" "${MODULE_NAME}.c" module.h value.h BUILD-INFO.txt
+            zip -T "${MODULE_NAME}-linux-x86_64.zip"
+            sha256sum "${MODULE_NAME}.so" > "${MODULE_NAME}.so.sha256"
+            sha256sum "${MODULE_NAME}-linux-x86_64.zip" > "${MODULE_NAME}-linux-x86_64.zip.sha256"
+            sha256sum -c "${MODULE_NAME}.so.sha256"
+            sha256sum -c "${MODULE_NAME}-linux-x86_64.zip.sha256"
+          )
+          ls -lh dist/
+
+      - name: Publish build to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gs_physics-v${{ env.MODULE_VERSION }}-build-${{ github.run_number }}
+          name: gs_physics v${{ env.MODULE_VERSION }} Linux build ${{ github.run_number }}
+          body: |
+            Manually triggered Linux x86_64 build of the greenServeFE gs_physics native module.
+
+            Module version: ${{ env.MODULE_VERSION }}
+            Source commit: ${{ github.sha }}
+
+            Assets include the shared module, C source, ABI headers, build metadata, ZIP package, and SHA-256 checksums.
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,0 +1,12 @@
+{
+  "name": "account",
+  "version": "1.0.0",
+  "description": "Flexible JSON-backed greenServeFE business records, custom fields, double-entry bookkeeping, balances and optional HTML management interface",
+  "main": "account.gsve",
+  "nativeDependencies": {
+    "server": "1.0.7",
+    "gs_compute": "1.0.3",
+    "filesystem": "1.0.0",
+    "gs_json": "1.0.0"
+  }
+}

@@ -16,10 +16,36 @@
 #include <time.h>
 #include <unistd.h>
 
-#define FS_MAX_DATA (32u * 1024u * 1024u)
 #define FS_COPY_CHUNK (64u * 1024u)
 
 static GSNativeAPI api;
+
+/* The filesystem module copies the native API table; use its allocator
+ * only when the complete optional memory extension is available. */
+static int module_memory_ready(void) {
+    return api.memory.abi_version == GSFE_MEMORY_API_VERSION &&
+        api.memory.struct_size >= offsetof(GSMemoryAPI, deallocate) + sizeof(api.memory.deallocate) &&
+        api.memory.allocate && api.memory.reallocate && api.memory.deallocate;
+}
+static void *module_alloc(size_t size) {
+    return module_memory_ready() ? api.memory.allocate(size) : malloc(size);
+}
+static void *module_realloc(void *ptr, size_t size) {
+    return module_memory_ready() ? api.memory.reallocate(ptr, size) : realloc(ptr, size);
+}
+static void module_free(void *ptr) {
+    if (!ptr) return;
+    if (module_memory_ready()) api.memory.deallocate(ptr);
+    else free(ptr);
+}
+static char *module_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *copy = module_alloc(n);
+    if (copy) memcpy(copy, s, n);
+    return copy;
+}
+
 
 /* Keep a private copy of the ABI table: the VM passes its table by value
    during initialization and native callbacks may run after that call. */
@@ -42,6 +68,18 @@ static GSValue error_object(const char *operation) {
     api.object_set(&out, "error", api.string(strerror(errno)));
     api.object_set(&out, "errno", api.number((double)errno));
     return out;
+}
+static int grow_buffer(char **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return 1;
+    size_t next = *cap ? *cap : 4096;
+    while (next < need) {
+        if (next > SIZE_MAX / 2) { next = need; break; }
+        next *= 2;
+    }
+    char *p = module_realloc(*buf, next);
+    if (!p) return 0;
+    *buf = p; *cap = next;
+    return 1;
 }
 static int write_all(int fd, const unsigned char *p, size_t n) {
     while (n) {
@@ -77,7 +115,7 @@ static int copy_file(const char *src, const char *dst) {
 }
 static int mkdirs_path(const char *path, mode_t mode) {
     if (!path || !*path) { errno = EINVAL; return 0; }
-    char *copy = strdup(path);
+    char *copy = module_strdup(path);
     if (!copy) return 0;
     size_t len = strlen(copy);
     while (len > 1 && copy[len - 1] == '/') copy[--len] = 0;
@@ -85,20 +123,20 @@ static int mkdirs_path(const char *path, mode_t mode) {
         if (*p == '/' || *p == 0) {
             char saved = *p; *p = 0;
             if (*copy && mkdir(copy, mode) != 0 && errno != EEXIST) {
-                free(copy); return 0;
+                module_free(copy); return 0;
             }
             if (*copy) {
                 struct stat st;
                 if (stat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) {
                     if (errno == 0) errno = ENOTDIR;
-                    free(copy); return 0;
+                    module_free(copy); return 0;
                 }
             }
             *p = saved;
             if (!saved) break;
         }
     }
-    free(copy);
+    module_free(copy);
     return 1;
 }
 static GSValue exists_fn(GSValue *a, size_t n) {
@@ -225,19 +263,19 @@ static GSValue read_text_fn(GSValue*a,size_t n) {
     for(;;) {
         ssize_t r=read(fd,chunk,sizeof chunk);
         if(r<0&&errno==EINTR)continue;
-        if(r<0){free(buf);close(fd);return api.null();}
+        if(r<0){module_free(buf);close(fd);return api.null();}
         if(r==0)break;
-        if((size_t)r>FS_MAX_DATA-len){free(buf);close(fd);errno=EFBIG;return api.null();}
-        if(len+(size_t)r+1>cap){size_t nc=cap?cap*2:4096;while(nc<len+(size_t)r+1)nc*=2;char*t=realloc(buf,nc);if(!t){free(buf);close(fd);return api.null();}buf=t;cap=nc;}
+        if ((size_t)r > SIZE_MAX - len - 1) { module_free(buf); close(fd); errno = EOVERFLOW; return api.null(); }
+        if (!grow_buffer(&buf, &cap, len + (size_t)r + 1)) { module_free(buf); close(fd); return api.null(); }
         memcpy(buf+len,chunk,(size_t)r);len+=(size_t)r;
     }
-    if(close(fd)!=0){free(buf);return api.null();}
-    if(!buf){buf=malloc(1);if(!buf)return api.null();}
-    buf[len]=0; GSValue out=api.string(buf);free(buf);return out;
+    if(close(fd)!=0){module_free(buf);return api.null();}
+    if(!buf){buf=module_alloc(1);if(!buf)return api.null();}
+    buf[len]=0; GSValue out=api.string(buf);module_free(buf);return out;
 }
 static GSValue write_text_common(GSValue*a,size_t n,int append) {
     const char*p=path_arg(a,n,0),*s=path_arg(a,n,1);
-    if(!p||!s||strlen(s)>FS_MAX_DATA)return boolean(0);
+    if(!p||!s)return boolean(0);
     int flags=O_WRONLY|O_CREAT|(append?O_APPEND:O_TRUNC);
     int fd=open(p,flags,0666); if(fd<0)return boolean(0);
     size_t z=strlen(s); int ok=write_all(fd,(const unsigned char*)s,z);
@@ -248,26 +286,35 @@ static GSValue append_text_fn(GSValue*a,size_t n){return write_text_common(a,n,1
 static GSValue read_hex_fn(GSValue*a,size_t n) {
     const char*p=path_arg(a,n,0);if(!p)return api.null();
     int fd=open(p,O_RDONLY);if(fd<0)return api.null();
-    size_t cap=4096,len=0;unsigned char *buf=malloc(cap);if(!buf){close(fd);return api.null();}
-    for(;;){if(len==cap){if(cap>=FS_MAX_DATA){free(buf);close(fd);errno=EFBIG;return api.null();}size_t nc=cap*2;if(nc>FS_MAX_DATA)nc=FS_MAX_DATA;unsigned char*t=realloc(buf,nc);if(!t){free(buf);close(fd);return api.null();}buf=t;cap=nc;}
-        ssize_t r=read(fd,buf+len,cap-len);if(r<0&&errno==EINTR)continue;if(r<0){free(buf);close(fd);return api.null();}if(!r)break;len+=(size_t)r;}
-    close(fd);if(len>(SIZE_MAX-1)/2){free(buf);return api.null();}
-    char *hex=malloc(len*2+1);if(!hex){free(buf);return api.null();}
+    size_t cap=4096,len=0;unsigned char *buf=module_alloc(cap);if(!buf){close(fd);return api.null();}
+    for(;;){
+        if(len==cap){
+            if(cap>SIZE_MAX/2){module_free(buf);close(fd);errno=EOVERFLOW;return api.null();}
+            size_t nc=cap*2;unsigned char*t=module_realloc(buf,nc);
+            if(!t){module_free(buf);close(fd);return api.null();}buf=t;cap=nc;
+        }
+        ssize_t r=read(fd,buf+len,cap-len);if(r<0&&errno==EINTR)continue;
+        if(r<0){module_free(buf);close(fd);return api.null();}if(!r)break;
+        if((size_t)r>SIZE_MAX-len){module_free(buf);close(fd);errno=EOVERFLOW;return api.null();}
+        len+=(size_t)r;
+    }
+    close(fd);if(len>(SIZE_MAX-1)/2){module_free(buf);return api.null();}
+    char *hex=module_alloc(len*2+1);if(!hex){module_free(buf);return api.null();}
     static const char h[]="0123456789abcdef";for(size_t i=0;i<len;i++){hex[i*2]=h[buf[i]>>4];hex[i*2+1]=h[buf[i]&15];}hex[len*2]=0;
-    GSValue out=api.string(hex);free(hex);free(buf);return out;
+    GSValue out=api.string(hex);module_free(hex);module_free(buf);return out;
 }
 static int hex_value(char c){if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1;}
 static GSValue write_hex_fn(GSValue*a,size_t n) {
     const char*p=path_arg(a,n,0),*s=path_arg(a,n,1);if(!p||!s)return boolean(0);
-    size_t z=strlen(s);if((z&1)||z/2>FS_MAX_DATA)return boolean(0);
-    unsigned char *buf=malloc(z/2?z/2:1);if(!buf)return boolean(0);
-    for(size_t i=0;i<z;i+=2){int hi=hex_value(s[i]),lo=hex_value(s[i+1]);if(hi<0||lo<0){free(buf);return boolean(0);}buf[i/2]=(unsigned char)((hi<<4)|lo);}
-    int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC,0666);if(fd<0){free(buf);return boolean(0);}
-    int ok=write_all(fd,buf,z/2);if(fsync(fd)!=0)ok=0;if(close(fd)!=0)ok=0;free(buf);return boolean(ok);
+    size_t z=strlen(s);if((z&1))return boolean(0);
+    unsigned char *buf=module_alloc(z/2?z/2:1);if(!buf)return boolean(0);
+    for(size_t i=0;i<z;i+=2){int hi=hex_value(s[i]),lo=hex_value(s[i+1]);if(hi<0||lo<0){module_free(buf);return boolean(0);}buf[i/2]=(unsigned char)((hi<<4)|lo);}
+    int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC,0666);if(fd<0){module_free(buf);return boolean(0);}
+    int ok=write_all(fd,buf,z/2);if(fsync(fd)!=0)ok=0;if(close(fd)!=0)ok=0;module_free(buf);return boolean(ok);
 }
 static GSValue readlink_fn(GSValue*a,size_t n) {
     const char*p=path_arg(a,n,0);if(!p)return api.null();
-    size_t cap=256;for(;;){char*b=malloc(cap+1);if(!b)return api.null();ssize_t z=readlink(p,b,cap);if(z<0){free(b);return api.null();}if((size_t)z<cap){b[z]=0;GSValue out=api.string(b);free(b);return out;}free(b);if(cap>FS_MAX_DATA/2)return api.null();cap*=2;}
+    size_t cap=256;for(;;){if(cap==SIZE_MAX)return api.null();char*b=module_alloc(cap+1);if(!b)return api.null();ssize_t z=readlink(p,b,cap);if(z<0){module_free(b);return api.null();}if((size_t)z<cap){b[z]=0;GSValue out=api.string(b);module_free(b);return out;}module_free(b);if(cap>SIZE_MAX/2)return api.null();cap*=2;}
 }
 static GSValue symlink_fn(GSValue*a,size_t n) {
     const char*target=path_arg(a,n,0),*linkpath=path_arg(a,n,1);
@@ -279,7 +326,7 @@ static GSValue realpath_fn(GSValue*a,size_t n) {
 }
 static GSValue cwd_fn(GSValue*a,size_t n) {
     (void)a;(void)n;size_t cap=256;
-    for(;;){char*b=malloc(cap);if(!b)return api.null();if(getcwd(b,cap)){GSValue out=api.string(b);free(b);return out;}int e=errno;free(b);if(e!=ERANGE||cap>FS_MAX_DATA)return api.null();cap*=2;}
+    for(;;){char*b=module_alloc(cap);if(!b)return api.null();if(getcwd(b,cap)){GSValue out=api.string(b);module_free(b);return out;}int e=errno;module_free(b);if(e!=ERANGE||cap>SIZE_MAX/2)return api.null();cap*=2;}
 }
 static GSValue chdir_fn(GSValue*a,size_t n) {
     const char*p=path_arg(a,n,0);return boolean(p&&chdir(p)==0);
@@ -310,9 +357,11 @@ static GSValue temp_dir_fn(GSValue*a,size_t n) {
 static GSValue info_fn(GSValue*a,size_t n) {
     (void)a;(void)n;GSValue out=api.object();
     api.object_set(&out,"name",api.string("filesystem"));
-    api.object_set(&out,"version",api.string("1.0.0"));
+    api.object_set(&out,"version",api.string("1.0.2"));
     api.object_set(&out,"platform",api.string("Linux/POSIX"));
-    api.object_set(&out,"max_data_bytes",api.number((double)FS_MAX_DATA));
+    api.object_set(&out,"max_data_bytes",api.number(-1));
+    api.object_set(&out,"storage_limit",api.string("No module-imposed file-size limit; constrained by OS, filesystem, process memory, and available resources"));
+    api.object_set(&out,"io_model",api.string("chunked system calls; read_text/read_bytes materialize results in memory"));
     api.object_set(&out,"binary_encoding",api.string("lowercase hexadecimal"));
     return out;
 }

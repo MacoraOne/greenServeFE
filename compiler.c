@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_COMPILER
+#include "memory_tracker.h"
 /* Loop bookkeeping: continue target, deferred break jumps, and enclosing loop. */
 typedef struct Loop {
     int start;

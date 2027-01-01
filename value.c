@@ -4,14 +4,34 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_VALUE
+#include "memory_tracker.h"
 
-typedef struct GSContainerNode { int type; void *ptr; size_t incoming; int marked; struct GSContainerNode *next; } GSContainerNode;
+typedef struct GSContainerNode {
+    int type;
+    void *ptr;
+    size_t incoming;
+    int marked;
+    struct GSContainerNode *next;
+    struct GSContainerNode *hash_next;
+} GSContainerNode;
 #define GS_GC_ENV 100
 static GSContainerNode *gs_containers;
+static GSContainerNode **gs_container_buckets;
+static size_t gs_container_bucket_count;
+static size_t gs_container_count;
+static GSContainerNode **gs_gc_worklist;
+static size_t gs_gc_worklist_count;
+static size_t gs_gc_worklist_capacity;
 static int gs_sweeping;
+static size_t gs_next_gc_bytes = 256u * 1024u;
 static void gs_track_container(int type, void *ptr);
 static void gs_untrack_container(int type, void *ptr);
 static GSContainerNode *gs_find_container(int type, void *ptr);
+static void gs_hash_insert(GSContainerNode *node);
+static void gs_hash_remove(GSContainerNode *node);
+static void gs_gc_mark_node(GSContainerNode *node);
 /* Duplicate a C string and stop on allocation failure. */
 static char * sd(const char * s) {
     char * p = strdup(s ? s:"");
@@ -429,24 +449,87 @@ GSValue gs_binary(int op, GSValue a, GSValue b) {
 }
 
 
+static size_t gs_hash_key(int type, const void *ptr) {
+    /* Mix in a fixed-width type so shifts are defined on 32-bit targets too. */
+    uint64_t x = (uint64_t)(uintptr_t)ptr;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x ^= (uint64_t)(unsigned)type * UINT64_C(0x9e3779b97f4a7c15);
+    return (size_t)x;
+}
+static int gs_hash_resize(size_t capacity) {
+    GSContainerNode **buckets = calloc(capacity, sizeof *buckets);
+    if (!buckets) return 0;
+    for (GSContainerNode *n = gs_containers; n; n = n->next) {
+        size_t slot = gs_hash_key(n->type, n->ptr) & (capacity - 1);
+        n->hash_next = buckets[slot];
+        buckets[slot] = n;
+    }
+    free(gs_container_buckets);
+    gs_container_buckets = buckets;
+    gs_container_bucket_count = capacity;
+    return 1;
+}
+static void gs_hash_insert(GSContainerNode *node) {
+    if (!gs_container_bucket_count) {
+        if (!gs_hash_resize(256)) abort();
+    } else if ((gs_container_count + 1) * 4 >= gs_container_bucket_count * 3) {
+        if (gs_container_bucket_count > SIZE_MAX / 2 ||
+            !gs_hash_resize(gs_container_bucket_count * 2)) abort();
+    }
+    size_t slot = gs_hash_key(node->type, node->ptr) & (gs_container_bucket_count - 1);
+    node->hash_next = gs_container_buckets[slot];
+    gs_container_buckets[slot] = node;
+    gs_container_count++;
+}
+static void gs_hash_remove(GSContainerNode *node) {
+    if (!gs_container_bucket_count || !node) return;
+    size_t slot = gs_hash_key(node->type, node->ptr) & (gs_container_bucket_count - 1);
+    GSContainerNode **link = &gs_container_buckets[slot];
+    while (*link && *link != node) link = &(*link)->hash_next;
+    if (*link) {
+        *link = node->hash_next;
+        node->hash_next = NULL;
+        if (gs_container_count) gs_container_count--;
+    }
+}
 static void gs_track_container(int type, void *ptr) {
     GSContainerNode *n=malloc(sizeof *n); if(!n) abort();
-    n->type=type;n->ptr=ptr;n->incoming=0;n->marked=0;n->next=gs_containers;gs_containers=n;
+    n->type=type;n->ptr=ptr;n->incoming=0;n->marked=0;n->next=NULL;
+    n->hash_next=NULL;gs_hash_insert(n);n->next=gs_containers;gs_containers=n;
     static size_t allocations_since_collection;
     if (++allocations_since_collection >= 256) { allocations_since_collection=0; (void)gs_collect_cycles(); }
 }
 static GSContainerNode *gs_find_container(int type, void *ptr) {
-    for(GSContainerNode*n=gs_containers;n;n=n->next)if(n->type==type&&n->ptr==ptr)return n;
+    if (!ptr || !gs_container_bucket_count) return NULL;
+    size_t slot = gs_hash_key(type, ptr) & (gs_container_bucket_count - 1);
+    for (GSContainerNode *n=gs_container_buckets[slot]; n; n=n->hash_next)
+        if(n->type==type && n->ptr==ptr)return n;
     return NULL;
 }
 static void gs_untrack_container(int type, void *ptr) {
-    GSContainerNode**link=&gs_containers;
-    while(*link){GSContainerNode*n=*link;if(n->type==type&&n->ptr==ptr){*link=n->next;free(n);return;}link=&n->next;}
+    GSContainerNode **link=&gs_containers;
+    while(*link){
+        GSContainerNode*n=*link;
+        if(n->type==type&&n->ptr==ptr){
+            *link=n->next;gs_hash_remove(n);free(n);return;
+        }
+        link=&n->next;
+    }
+}
+static void gs_gc_mark_node(GSContainerNode *node) {
+    if (!node || node->marked) return;
+    node->marked = 1;
+    if (gs_gc_worklist_count >= gs_gc_worklist_capacity) abort();
+    gs_gc_worklist[gs_gc_worklist_count++] = node;
 }
 static void gs_gc_env_edge(GSEnvironment *env,int mark,int*changed) {
     if(!env)return;
     GSContainerNode*n=gs_find_container(GS_GC_ENV,env);if(!n)return;
-    if(mark){if(!n->marked){n->marked=1;*changed=1;}}else n->incoming++;
+    if(mark) gs_gc_mark_node(n);
+    else n->incoming++;
+    (void)changed;
 }
 static void gs_gc_edge(GSValue v,int mark,int*changed) {
     void*p=NULL;int type=0;
@@ -456,7 +539,9 @@ static void gs_gc_edge(GSValue v,int mark,int*changed) {
     else if(v.type==V_FUNCTION){p=v.as.function.closure;type=GS_GC_ENV;}
     else return;
     GSContainerNode*n=gs_find_container(type,p);if(!n)return;
-    if(mark){if(!n->marked){n->marked=1;*changed=1;}}else n->incoming++;
+    if(mark) gs_gc_mark_node(n);
+    else n->incoming++;
+    (void)changed;
 }
 static void gs_gc_visit(GSContainerNode*n,int mark,int*changed) {
     if(n->type==V_ARRAY){GSArray*a=n->ptr;for(size_t i=0;i<a->count;i++)gs_gc_edge(a->items[i],mark,changed);}
@@ -488,12 +573,21 @@ static void gs_gc_release_edges(GSContainerNode*n) {
    environments. External references seed marking; unreachable cycles sweep. */
 size_t gs_collect_cycles(void) {
     if(gs_sweeping)return 0;
+    struct timespec gc_start = {0}, gc_end = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &gc_start);
     for(GSContainerNode*n=gs_containers;n;n=n->next){n->incoming=0;n->marked=0;}
     for(GSContainerNode*n=gs_containers;n;n=n->next)gs_gc_visit(n,0,NULL);
+    gs_gc_worklist_capacity = gs_container_count ? gs_container_count : 1;
+    gs_gc_worklist = malloc(gs_gc_worklist_capacity * sizeof *gs_gc_worklist);
+    if (!gs_gc_worklist) abort();
+    gs_gc_worklist_count = 0;
     for(GSContainerNode*n=gs_containers;n;n=n->next)
-        if(gs_gc_refs(n)>n->incoming)n->marked=1;
-    int changed=1;
-    while(changed){changed=0;for(GSContainerNode*n=gs_containers;n;n=n->next)if(n->marked)gs_gc_visit(n,1,&changed);}
+        if(gs_gc_refs(n)>n->incoming) gs_gc_mark_node(n);
+    for(size_t i=0;i<gs_gc_worklist_count;i++)
+        gs_gc_visit(gs_gc_worklist[i],1,NULL);
+    free(gs_gc_worklist);
+    gs_gc_worklist = NULL;
+    gs_gc_worklist_count = gs_gc_worklist_capacity = 0;
     size_t collected=0;gs_sweeping=1;
     for(GSContainerNode*n=gs_containers;n;n=n->next)if(!n->marked)gs_gc_release_edges(n);
     GSContainerNode**link=&gs_containers;
@@ -501,6 +595,7 @@ size_t gs_collect_cycles(void) {
         GSContainerNode*n=*link;
         if(n->marked){link=&n->next;continue;}
         *link=n->next;
+        gs_hash_remove(n);
         if(n->type==V_ARRAY){GSArray*a=n->ptr;free(a->items);free(a);}
         else if(n->type==V_OBJECT){GSObject*o=n->ptr;for(size_t i=0;i<o->count;i++)free(o->items[i].key);free(o->items);free(o);}
         else if(n->type==V_ITER)free(n->ptr);
@@ -512,9 +607,42 @@ size_t gs_collect_cycles(void) {
         }
         free(n);collected++;
     }
-    gs_sweeping=0;return collected;
+    gs_sweeping=0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &gc_end);
+    uint64_t elapsed = (uint64_t)(gc_end.tv_sec - gc_start.tv_sec) * 1000000000ULL;
+    if (gc_end.tv_nsec >= gc_start.tv_nsec) elapsed += (uint64_t)(gc_end.tv_nsec - gc_start.tv_nsec);
+    else elapsed -= (uint64_t)(gc_start.tv_nsec - gc_end.tv_nsec);
+    gs_memory_record_gc(collected, elapsed, gs_memory_tracked_count());
+    {
+        GSMemoryStats stats;
+        if (gs_memory_get_stats(&stats)) {
+            size_t live = stats.categories[GS_MEMORY_CATEGORY_VALUE].current_bytes;
+            size_t step = collected == 0 ? 128u * 1024u : 64u * 1024u;
+            if (live > SIZE_MAX - step) gs_next_gc_bytes = SIZE_MAX;
+            else gs_next_gc_bytes = live + step;
+        }
+    }
+    return collected;
 }
-size_t gs_memory_tracked_count(void){size_t n=0;for(GSContainerNode*x=gs_containers;x;x=x->next)n++;return n;}
-void *gs_memory_allocate(size_t n){return malloc(n?n:1);}
-void *gs_memory_reallocate(void*p,size_t n){return realloc(p,n?n:1);}
-void gs_memory_deallocate(void*p){free(p);}
+size_t gs_memory_tracked_count(void){return gs_container_count;}
+int gs_memory_should_collect(void) {
+    GSMemoryStats stats;
+    if (!gs_memory_get_stats(&stats)) return gs_container_count >= 256;
+    size_t value_bytes = stats.categories[GS_MEMORY_CATEGORY_VALUE].current_bytes;
+    return gs_container_count >= 128 && value_bytes >= gs_next_gc_bytes;
+}
+
+static GSGCStats gs_gc_statistics;
+void gs_memory_record_gc(size_t collected, uint64_t duration_ns, size_t tracked) {
+    gs_gc_statistics.collection_count++;
+    gs_gc_statistics.total_duration_ns += duration_ns;
+    gs_gc_statistics.last_duration_ns = duration_ns;
+    gs_gc_statistics.total_collected_objects += collected;
+    gs_gc_statistics.last_collected_objects = collected;
+    gs_gc_statistics.tracked_objects = tracked;
+}
+int gs_memory_get_gc_stats(GSGCStats *out) {
+    if (!out) return 0;
+    *out = gs_gc_statistics;
+    return 1;
+}

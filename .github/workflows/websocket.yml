@@ -1,0 +1,39 @@
+name: Build WebSocket module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'websocket.c'
+      - '.github/workflows/websocket.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebsockets-dev python3-websockets openssl zip
+
+      - name: Compile module with strict warnings
+        run: |
+          set -euo pipefail
+          mkdir -p dist modules
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -fPIC -shared \
+            -I. $(pkg-config --cflags libwebsockets) \
+            -o dist/websocket.so websocket.c \
+            $(pkg-config --libs libwebsockets)
+          nm -D dist/websocket.so | grep -q greenServeFE_module_init
+          ldd dist/websocket.so
+          cp websocket.c module.h value.h dist/
+          (cd dist && zip -j websocket-linux-x86_64.zip websocket.so websocket.c module.h value.h && sha256sum websocket.so websocket-linux-x86_64.zip > SHA256SUMS)
+
+      
+      - uses: actions/upload-artifact@v4
+        with:
+          name: websocket-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

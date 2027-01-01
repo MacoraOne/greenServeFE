@@ -1,0 +1,38 @@
+name: Build gs_chemistry module
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, verify, and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/gs_chemistry.so gs_chemistry.c -lm
+          nm -D dist/gs_chemistry.so | grep -q greenServeFE_module_init
+          readelf -Ws dist/gs_chemistry.so | grep -q greenServeFE_module_init
+          test -s dist/gs_chemistry.so
+          cp gs_chemistry.c module.h value.h dist/
+          zip -j dist/gs_chemistry-linux-x86_64.zip dist/gs_chemistry.so dist/gs_chemistry.c dist/module.h dist/value.h
+          sha256sum dist/gs_chemistry.so > dist/gs_chemistry.so.sha256
+          sha256sum dist/gs_chemistry-linux-x86_64.zip > dist/gs_chemistry-linux-x86_64.zip.sha256
+          sha256sum -c dist/gs_chemistry.so.sha256
+          sha256sum -c dist/gs_chemistry-linux-x86_64.zip.sha256
+      - name: Publish build to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gs_chemistry-build-${{ github.run_number }}
+          name: gs_chemistry module build ${{ github.run_number }}
+          body: |
+            Manually triggered Linux x86_64 build of the greenServeFE gs_chemistry scientific native module.
+            Assets include the shared module, C source, ABI headers, ZIP package, and SHA-256 checksums.
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

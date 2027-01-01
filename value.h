@@ -174,6 +174,8 @@ GSValue gs_iterator(GSValue);
 void gs_retain(GSValue);
 size_t gs_collect_cycles(void);
 size_t gs_memory_tracked_count(void);
+/* Adaptive pressure check used by the VM's periodic safe-point. */
+int gs_memory_should_collect(void);
 void *gs_memory_allocate(size_t);
 void *gs_memory_reallocate(void *, size_t);
 void gs_memory_deallocate(void *);

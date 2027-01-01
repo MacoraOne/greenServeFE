@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_PARSER
+#include "memory_tracker.h"
 /* Shared parser cursor and error count for the active parse_program call. */
 static TokenList * T;
 static size_t pos;

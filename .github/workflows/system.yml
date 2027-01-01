@@ -1,0 +1,26 @@
+name: Build system module
+# Validates the native module against the repository ABI.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'system.c'
+      - '.github/workflows/system.yml'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and verify ABI
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/system.so system.c
+          nm -D dist/system.so | grep greenServeFE_module_init
+          cp system.c module.h value.h dist/
+          (cd dist && zip -j system-linux-x86_64.zip system.so system.c module.h value.h && sha256sum system.so system-linux-x86_64.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: system-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

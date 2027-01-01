@@ -1,0 +1,46 @@
+name: Build gs_base64 module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential zip
+
+      - name: Build gs_base64 module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic \
+            -fPIC -shared -I. -o dist/gs_base64.so gs_base64.c
+
+      - name: Package gs_base64 module
+        run: |
+          set -euo pipefail
+          cp gs_base64.c module.h value.h dist/
+          zip -j dist/gs_base64-linux-x86_64.zip \
+            dist/gs_base64.so dist/gs_base64.c dist/module.h dist/value.h
+          sha256sum dist/gs_base64.so > dist/gs_base64.so.sha256
+          sha256sum dist/gs_base64-linux-x86_64.zip > dist/gs_base64-linux-x86_64.zip.sha256
+
+      - name: Publish gs_base64 module release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gs-base64-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: greenServeFE gs_base64 module build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/gs_base64-linux-x86_64.zip
+            dist/gs_base64.so
+            dist/gs_base64.so.sha256
+            dist/gs_base64-linux-x86_64.zip.sha256

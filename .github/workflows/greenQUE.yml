@@ -1,0 +1,29 @@
+name: Build greenQUE module
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/greenQUE.so greenQUE.c
+          nm -D dist/greenQUE.so | grep greenServeFE_module_init
+          cp greenQUE.c dist/greenQUE.c
+          zip -j dist/greenQUE-linux-x86_64.zip dist/greenQUE.so dist/greenQUE.c
+          sha256sum dist/greenQUE.so > dist/greenQUE.so.sha256
+          sha256sum dist/greenQUE-linux-x86_64.zip > dist/greenQUE-linux-x86_64.zip.sha256
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="greenQUE-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/* --title "greenQUE Linux build ${GITHUB_RUN_NUMBER}" --notes "Native file-backed data module for greenServeFE. No SQLite dependency." --target "${GITHUB_SHA}"

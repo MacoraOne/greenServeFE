@@ -1,0 +1,168 @@
+name: Build greenServeFE Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: greenServeFE version
+        required: true
+        default: "1.0.6"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows release package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "download", "extracted", "stage", "dist" | Out-Null
+          gh release download windows-v1.0.6-build-7 --repo dominexmacedon-docs/greenServeFE-build --pattern "greenServeFE-windows-x86_64.zip" --dir download
+          Expand-Archive -Path "download/greenServeFE-windows-x86_64.zip" -DestinationPath "extracted" -Force
+          $exe = Get-ChildItem -Path "extracted" -Filter "greenServeFE.exe" -File -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "greenServeFE.exe was not found in the downloaded release archive." }
+          $dlls = @(Get-ChildItem -Path $exe.DirectoryName -Filter "*.dll" -File -Recurse)
+          if ($dlls.Count -eq 0) { throw "No runtime DLL files were found beside the executable." }
+          if (-not ($dlls | Where-Object { $_.Name -ieq "cygwin1.dll" })) { throw "cygwin1.dll is missing from the release package." }
+          Copy-Item $exe.FullName "stage/greenServeFE.exe" -Force
+          New-Item -ItemType Directory -Force -Path "stage/runtime" | Out-Null
+          foreach ($dll in $dlls) { Copy-Item $dll.FullName "stage/runtime/$($dll.Name)" -Force }
+          Write-Host "Runtime DLL count: $($dlls.Count)"
+          Get-ChildItem "stage" -Recurse | Select-Object FullName
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install innosetup --no-progress -y
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { throw "ISCC.exe was not found." }
+
+      - name: Create Inno Setup script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          #define MyAppName "greenServeFE"
+          #define MyAppVersion "${{ inputs.version }}"
+          #define MyAppPublisher "Dominex Macedon"
+
+          [Setup]
+          AppId={{B2E94E38-8D5C-4C20-A2A7-7E6F0B6C3A11}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppPublisher={#MyAppPublisher}
+          DefaultDirName={autopf}\greenServeFE
+          DefaultGroupName=greenServeFE
+          OutputDir=dist
+          OutputBaseFilename=greenServeFE-Setup
+          ArchitecturesInstallIn64BitMode=x64
+          PrivilegesRequired=lowest
+          ChangesEnvironment=yes
+          UninstallDisplayIcon={app}\greenServeFE.exe
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
+
+          [Files]
+          Source: "stage\greenServeFE.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "stage\runtime\*.dll"; DestDir: "{app}\runtime"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\greenServeFE"; Filename: "{app}\greenServeFE.exe"
+          Name: "{autodesktop}\greenServeFE"; Filename: "{app}\greenServeFE.exe"; Tasks: desktopicon
+
+          [Code]
+          procedure AddPathEntry(var PathValue: string; const Entry: string);
+          begin
+            if (Entry <> '') and (Pos(';' + Lowercase(Entry) + ';', ';' + Lowercase(PathValue) + ';') = 0) then
+            begin
+              if PathValue <> '' then PathValue := PathValue + ';';
+              PathValue := PathValue + Entry;
+            end;
+          end;
+
+          procedure RemovePathEntry(var PathValue: string; const Entry: string);
+          var
+            StartPos: Integer;
+            SeparatorPos: Integer;
+            Part: string;
+            NewPath: string;
+          begin
+            StartPos := 1;
+            NewPath := '';
+            while StartPos <= Length(PathValue) + 1 do
+            begin
+              SeparatorPos := Pos(';', Copy(PathValue, StartPos, Length(PathValue) - StartPos + 1));
+              if SeparatorPos = 0 then
+              begin
+                Part := Trim(Copy(PathValue, StartPos, Length(PathValue) - StartPos + 1));
+                StartPos := Length(PathValue) + 2;
+              end
+              else
+              begin
+                Part := Trim(Copy(PathValue, StartPos, SeparatorPos - 1));
+                StartPos := StartPos + SeparatorPos;
+              end;
+              if (Part <> '') and (CompareText(Part, Entry) <> 0) then
+              begin
+                if NewPath <> '' then NewPath := NewPath + ';';
+                NewPath := NewPath + Part;
+              end;
+            end;
+            PathValue := NewPath;
+          end;
+
+          procedure CurStepChanged(CurStep: TSetupStep);
+          var
+            UserPath: string;
+          begin
+            if CurStep = ssPostInstall then
+            begin
+              if not RegQueryStringValue(HKCU, 'Environment', 'Path', UserPath) then UserPath := '';
+              AddPathEntry(UserPath, ExpandConstant('{app}'));
+              AddPathEntry(UserPath, ExpandConstant('{app}\runtime'));
+              RegWriteExpandStringValue(HKCU, 'Environment', 'Path', UserPath);
+            end;
+          end;
+
+          procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+          var
+            UserPath: string;
+          begin
+            if CurUninstallStep = usUninstall then
+            begin
+              if RegQueryStringValue(HKCU, 'Environment', 'Path', UserPath) then
+              begin
+                RemovePathEntry(UserPath, ExpandConstant('{app}'));
+                RemovePathEntry(UserPath, ExpandConstant('{app}\runtime'));
+                RegWriteExpandStringValue(HKCU, 'Environment', 'Path', UserPath);
+              end;
+            end;
+          end;
+          '@ | Set-Content -Path "greenServeFE.iss" -Encoding UTF8
+
+      - name: Compile installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "greenServeFE.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed: $LASTEXITCODE" }
+          if (-not (Test-Path "dist/greenServeFE-Setup.exe")) { throw "Installer output was not created." }
+
+      - name: Publish installer release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-installer-v${{ inputs.version }}-build-${{ github.run_number }}
+          name: greenServeFE Windows Installer ${{ inputs.version }} build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: dist/greenServeFE-Setup.exe

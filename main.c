@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include <ctype.h>
 
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_VM_RUNTIME
+#include "memory_tracker.h"
+
 static char*read_file(const char*p){FILE*f=fopen(p,"rb");if(!f){perror(p);return NULL;}if(fseek(f,0,SEEK_END)!=0){fclose(f);return NULL;}long n=ftell(f);if(n<0){fclose(f);return NULL;}rewind(f);char*s=malloc((size_t)n+1);if(!s)exit(2);size_t got=fread(s,1,(size_t)n,f);fclose(f);s[got]=0;return s;}
 static void usage(const char*p){printf("greenServeFE - greenServe fast execution VM\n\nUsage:\n  %s file.gsve\n  %s --dump file.gsve\n  %s --trace file.gsve\n  %s --profile file.gsve\n  %s --version\n",p,p,p,p,p);}
 
@@ -69,7 +72,7 @@ static void print_diagnostics_with_source(FILE *captured,const char *source){
 
 int main(int argc,char**argv){
     if(argc<2||argc>3){usage(argv[0]);return 2;}
-    if(!strcmp(argv[1],"--version")){puts("greenServeFE 1.1.0");return 0;}
+    if(!strcmp(argv[1],"--version")){puts("greenServeFE 1.1.2");return 0;}
     int dump=0,trace=0,profile=0;
     const char*path=argv[1];
     if(!strcmp(argv[1],"--dump")||!strcmp(argv[1],"--trace")||!strcmp(argv[1],"--profile")){

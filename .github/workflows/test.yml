@@ -1,0 +1,77 @@
+name: Build and Test greenServeFE and gs_brain
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libcurl4-openssl-dev
+
+      - name: Build greenServeFE VM
+        run: |
+          set -euo pipefail
+          make clean all
+          test -x ./greenServeFE
+
+      - name: Build gs_brain shared library
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -Wno-unused-parameter -fPIC -shared -I. $(pkg-config --cflags libcurl) -o dist/gs_brain.so ai-modules/gs_brain.c $(pkg-config --libs libcurl) -lm
+          nm -D dist/gs_brain.so | grep -q greenServeFE_module_init
+          echo "GREENSERVE_MODULE_PATH=$GITHUB_WORKSPACE/dist" >> "$GITHUB_ENV"
+
+      - name: Run real-data logistic regression
+        run: |
+          set -euo pipefail
+          ./greenServeFE test.gsve | tee /tmp/iris-training.log
+          grep -q "PASS: Iris training, prediction, and held-out evaluation" /tmp/iris-training.log
+          ! grep -q "FAIL:" /tmp/iris-training.log
+
+      - name: Run native subsystem checks
+        run: |
+          set -euo pipefail
+          ./greenServeFE tests/gs_brain-components.gsve | tee /tmp/brain-components.log
+          grep -q "PASS: array operations" /tmp/brain-components.log
+          grep -q "PASS: reverse-mode autograd" /tmp/brain-components.log
+          grep -q "PASS: dataset one-hot encoding" /tmp/brain-components.log
+          grep -q "PASS: SGD optimizer update" /tmp/brain-components.log
+          grep -q "PASS: numeric checkpoint round-trip" /tmp/brain-components.log
+          ! grep -q "FAIL:" /tmp/brain-components.log
+          rm -f tests/gs_brain-test.gsckpt
+
+      - name: Run nested structures and class-like core regression tests
+        run: |
+          set -euo pipefail
+          output="$(./greenServeFE tests/core-builtins.gsve)"
+          printf '%s\n' "$output"
+          grep -q "GREEN_SERVE_FE_CORE_BUILTINS_PASS" <<<"$output"
+          ! grep -q "GREEN_SERVE_FE_CORE_BUILTINS_FAIL" <<<"$output"
+
+      - name: Run core VM smoke test
+        run: |
+          set -euo pipefail
+          ./greenServeFE tests/vm-smoke.gsve | tee /tmp/vm-smoke.log
+          grep -q "vm ok" /tmp/vm-smoke.log
+
+      - name: Run .gsve script import regression tests
+        run: |
+          set -euo pipefail
+          ./greenServeFE tests/script_imports.gsve | tee /tmp/script-imports.log
+          grep -q "GREEN_SERVE_FE_SCRIPT_IMPORTS_PASS" /tmp/script-imports.log
+          ./greenServeFE tests/script_imports/runner.gsve | tee /tmp/script-relative-imports.log
+          grep -q "GREEN_SERVE_FE_RELATIVE_SCRIPT_IMPORT_PASS" /tmp/script-relative-imports.log

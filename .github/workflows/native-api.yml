@@ -1,0 +1,94 @@
+name: Build greenServeFE Native API SDK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-native-api:
+    name: Build, verify, and publish native module SDK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils zip
+
+      - name: Build greenServeFE runtime
+        run: |
+          set -euo pipefail
+          make
+
+      - name: Build public native API reference module
+        working-directory: native-api
+        run: |
+          set -euo pipefail
+          make clean
+          make
+          test -s module_api.so
+          nm -D module_api.so | grep -F 'greenServeFE_module_init'
+
+      - name: Test module loading and exported functions
+        run: |
+          set -euo pipefail
+          cat > native-api/native-api-test.gsve <<'GSVE'
+          import module_api;
+
+          print(module_api.version());
+          print(module_api.abi_version());
+          print(module_api.echo("native module loaded"));
+          print(module_api.type_of([1, 2, 3]));
+          print(module_api.sum(10, 20, 30));
+          print(module_api.object_keys({name: "Ada", language: "greenServeFE"}));
+          print(module_api.array_copy([1, 2, 3]));
+          GSVE
+          GREENSERVE_MODULE_PATH="$PWD/native-api" ./greenServeFE native-api/native-api-test.gsve
+
+      - name: Package developer SDK
+        run: |
+          set -euo pipefail
+          mkdir -p dist/greenServeFE-native-api
+          cp native-api/module_api.h dist/greenServeFE-native-api/
+          cp native-api/module-api.c dist/greenServeFE-native-api/
+          cp native-api/Makefile dist/greenServeFE-native-api/
+          cp native-api/README.md dist/greenServeFE-native-api/
+          cp native-api/module_api.so dist/greenServeFE-native-api/
+          cp native-api/native-api-test.gsve dist/greenServeFE-native-api/
+          cp greenServeFE dist/greenServeFE-native-api/
+          tar -czf dist/greenServeFE-native-api-linux-x86_64.tar.gz -C dist greenServeFE-native-api
+          sha256sum dist/greenServeFE-native-api-linux-x86_64.tar.gz > dist/greenServeFE-native-api-linux-x86_64.tar.gz.sha256
+          ls -lh dist
+
+      - name: Publish SDK GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: greenServeFE-native-api-v1.0.0
+          name: greenServeFE Native API SDK v1.0.0
+          target_commitish: ${{ github.sha }}
+          body: |
+            ## greenServeFE Native API SDK
+
+            Standalone developer package for building and using native greenServeFE modules.
+
+            The release includes:
+            - Public native module ABI header
+            - Reference native module source and Makefile
+            - Prebuilt Linux x86_64 reference module
+            - greenServeFE runtime executable
+            - Example GSVE test program
+            - SHA-256 checksum
+
+            See README.md in the package for build and integration instructions.
+          files: |
+            dist/greenServeFE-native-api-linux-x86_64.tar.gz
+            dist/greenServeFE-native-api-linux-x86_64.tar.gz.sha256
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false

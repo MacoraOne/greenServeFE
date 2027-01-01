@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_LEXER
+#include "memory_tracker.h"
 #define C_RED "\033[31m"
 #define C_YELLOW "\033[33m"
 #define C_CYAN "\033[36m"

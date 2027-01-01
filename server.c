@@ -25,10 +25,26 @@
 #include <unistd.h>
 #include <zlib.h>
 
+static GSNativeAPI api_storage;
 static const GSNativeAPI *api;
 #define SERVER_DEFAULT_MAX_BODY_SIZE (16u * 1024u * 1024u)
 #define SERVER_HARD_MAX_BODY_SIZE (64u * 1024u * 1024u)
 static size_t server_max_body_size = SERVER_DEFAULT_MAX_BODY_SIZE;
+
+static int server_memory_api_ready(void)
+{
+    return api &&
+           api->memory.abi_version == GSFE_MEMORY_API_VERSION &&
+           api->memory.struct_size >=
+               offsetof(GSMemoryAPI, collect) + sizeof(api->memory.collect) &&
+           api->memory.collect != NULL;
+}
+
+static size_t server_collect_cycles(void)
+{
+    if (!server_memory_api_ready()) return 0;
+    return api->memory.collect();
+}
 
 static char *dup_string(const char *text);
 static int path_match(const char *pattern, const char *path, GSValue *params);
@@ -255,7 +271,7 @@ static GSValue http_request(GSValue *args, size_t argc)
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &result.body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_headers);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &result);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "greenServeFE/1.0.7");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "greenServeFE/1.0.8");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
 
@@ -1433,7 +1449,7 @@ static int send_response(
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Server: greenServeFE/1.0.7\r\n"
+        "Server: greenServeFE/1.0.8\r\n"
         "Connection: %s\r\n",
         status,
         reason,
@@ -2739,6 +2755,10 @@ static pid_t spawn_server_worker(
     server_stop_requested = 0;
 
     long handled = 0;
+    long requests_since_gc = 0;
+    long gc_interval = option_number(options, "gc_interval_requests", 64);
+    if (gc_interval < 1) gc_interval = 1;
+    if (gc_interval > 10000) gc_interval = 10000;
     while (!server_stop_requested) {
         if (max_requests > 0 &&
             __sync_fetch_and_add(shared_served, 0) >= max_requests)
@@ -2789,6 +2809,17 @@ static pid_t spawn_server_worker(
             keep_alive = 0;
             handle_connection(client, ssl, tls, root, index, options, &keep_alive);
             request_count++;
+            requests_since_gc++;
+
+            /*
+             * handle_connection() has released its request-local GSValues.
+             * Count across connections so short-lived HTTP connections also
+             * trigger collection during long-running worker lifetimes.
+             */
+            if (requests_since_gc >= gc_interval) {
+                server_collect_cycles();
+                requests_since_gc = 0;
+            }
         } while (keep_alive && !server_stop_requested &&
                  request_count < keep_alive_requests);
 
@@ -2901,7 +2932,7 @@ static GSValue serve(GSValue *args, size_t argc)
     server_max_body_size = (size_t)configured_body_limit;
 
     long max_requests = option_number(options, "max_requests", 0);
-    long max_connections = option_number(options, "max_connections_per_worker", 0);
+    long max_connections = option_number(options, "max_connections_per_worker", 10000);
     long request_timeout = option_number(options, "request_timeout", 15);
     if (request_timeout < 1) request_timeout = 1;
     if (request_timeout > 120) request_timeout = 120;
@@ -3134,7 +3165,7 @@ static GSValue route_page(GSValue *args, size_t argc)
 static GSValue server_info(GSValue *args, size_t argc)
 {
     (void)args; (void)argc;
-    GSValue info = api->object(); GSValue v = api->string("1.0.7");
+    GSValue info = api->object(); GSValue v = api->string("1.0.8");
     api->object_set(&info, "version", v); api->release(v);
     v = api->string("greenServeFE native HTTP runtime"); api->object_set(&info, "name", v); api->release(v);
     GSValue features = api->array();
@@ -3145,7 +3176,36 @@ static GSValue server_info(GSValue *args, size_t argc)
 
 GSValue greenServeFE_module_init(const GSNativeAPI *native_api)
 {
-    api = native_api;
+    /*
+     * Keep a module-owned API table for the lifetime of callbacks and
+     * forked workers. The ABI v1 prefix is mandatory; memory is optional.
+     */
+    if (!native_api ||
+        native_api->abi_version != GSFE_MODULE_ABI_VERSION ||
+        !native_api->null || !native_api->number || !native_api->boolean ||
+        !native_api->string || !native_api->object || !native_api->array ||
+        !native_api->native || !native_api->copy || !native_api->retain ||
+        !native_api->release || !native_api->array_push ||
+        !native_api->array_count || !native_api->array_get ||
+        !native_api->array_set || !native_api->object_count ||
+        !native_api->object_key || !native_api->object_set ||
+        !native_api->object_get || !native_api->cstring ||
+        !native_api->truthy || !native_api->number_value)
+        return gs_null();
+
+    memcpy(&api_storage, native_api, sizeof(api_storage));
+    api = &api_storage;
+
+    /*
+     * Ignore an absent or incompatible optional memory extension. The
+     * module continues to work with the ABI v1 reference-counting API.
+     */
+    if (api->memory.abi_version != GSFE_MEMORY_API_VERSION ||
+        api->memory.struct_size < sizeof(GSMemoryAPI) ||
+        !api->memory.collect) {
+        memset(&api_storage.memory, 0, sizeof(api_storage.memory));
+    }
+
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     GSValue module = api->object();

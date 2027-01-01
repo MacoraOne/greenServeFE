@@ -10,9 +10,12 @@
 
 #include "bytecode.h"
 
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_BYTECODE
+#include "memory_tracker.h"
 
 /*
  * Duplicate a string.

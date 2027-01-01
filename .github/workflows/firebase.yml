@@ -1,0 +1,71 @@
+name: Build Firebase GSVE package
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package and publish Firebase GSVE package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zip unzip jq
+
+      - name: Validate package manifest and entry point
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s firebase/package.json
+          test -s firebase/firebase.gsve
+          jq -e '.name == "firebase" and .version == "1.0.0" and .main == "firebase.gsve" and .nativeDependencies.server == "1.0.7" and .nativeDependencies.gs_json == "1.0.0" and .nativeDependencies.filesystem == "1.0.0" and .nativeDependencies.system == "1.0.0"' firebase/package.json
+          grep -Fq 'import server;' firebase/firebase.gsve
+          grep -Fq 'import filesystem;' firebase/firebase.gsve
+          grep -Fq 'import system;' firebase/firebase.gsve
+          grep -Fq 'import gs_json;' firebase/firebase.gsve
+          grep -Fq 'func initialize(config)' firebase/firebase.gsve
+          grep -Fq 'func auth_signin(email, password)' firebase/firebase.gsve
+          grep -Fq 'func database_get(path)' firebase/firebase.gsve
+          grep -Fq 'func firestore_get(document_path)' firebase/firebase.gsve
+          grep -Fq 'func storage_upload_text(object_path, content, content_type)' firebase/firebase.gsve
+
+      - name: Build source-only ZIP (no compilation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd firebase && zip -q -9 ../dist/firebase-gsve-linux-x86_64.zip package.json firebase.gsve)
+          unzip -t dist/firebase-gsve-linux-x86_64.zip
+          unzip -Z1 dist/firebase-gsve-linux-x86_64.zip | sort > dist/archive-files.txt
+          printf '%s\n' firebase.gsve package.json | sort > dist/expected-files.txt
+          diff -u dist/expected-files.txt dist/archive-files.txt
+          sha256sum dist/firebase-gsve-linux-x86_64.zip > dist/firebase-gsve-linux-x86_64.zip.sha256
+          cat dist/firebase-gsve-linux-x86_64.zip.sha256
+
+      - name: Publish Firebase GSVE package release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: firebase-v1.0.0
+          name: Firebase GSVE package v1.0.0
+          target_commitish: "${{ github.sha }}"
+          body: |
+            Firebase REST client package for greenServeFE.
+
+            Install with: one install firebase
+            Import with: import firebase;
+
+            This is a source-only package. The ZIP contains package.json
+            and firebase.gsve at its root; no compilation is performed.
+          draft: false
+          prerelease: false
+          files: |
+            dist/firebase-gsve-linux-x86_64.zip
+            dist/firebase-gsve-linux-x86_64.zip.sha256

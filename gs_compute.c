@@ -16,6 +16,78 @@
  */
 static const GSNativeAPI *api;
 
+/* Scratch allocations are owned by this module, never by the VM collector.
+ * Store the matching deallocator beside each block so allocator selection
+ * remains correct even if the active API pointer changes later. */
+typedef union {
+    max_align_t alignment;
+    struct { void (*deallocate)(void *); } owner;
+} GSComputeAllocationHeader;
+
+static int compute_memory_api_ready(void) {
+    if (!api || api->memory.abi_version != GSFE_MEMORY_API_VERSION) return 0;
+    if (api->memory.struct_size <
+        offsetof(GSMemoryAPI, deallocate) + sizeof(api->memory.deallocate)) return 0;
+    return api->memory.allocate && api->memory.deallocate;
+}
+
+static void *compute_alloc(size_t size) {
+    if (size > SIZE_MAX - sizeof(GSComputeAllocationHeader) - 1) return NULL;
+    size_t total = sizeof(GSComputeAllocationHeader) + (size ? size : 1);
+    void *(*allocate_fn)(size_t) = compute_memory_api_ready()
+        ? api->memory.allocate : malloc;
+    void (*deallocate_fn)(void *) = compute_memory_api_ready()
+        ? api->memory.deallocate : free;
+    GSComputeAllocationHeader *header =
+        (GSComputeAllocationHeader *)allocate_fn(total);
+    if (!header) return NULL;
+    header->owner.deallocate = deallocate_fn;
+    return (void *)(header + 1);
+}
+
+static void *compute_calloc(size_t count, size_t size) {
+    if (size && count > SIZE_MAX / size) return NULL;
+    size_t total = count * size;
+    void *memory = compute_alloc(total);
+    if (memory) memset(memory, 0, total ? total : 1);
+    return memory;
+}
+
+static void compute_free(void *memory) {
+    if (!memory) return;
+    GSComputeAllocationHeader *header =
+        ((GSComputeAllocationHeader *)memory) - 1;
+    void (*deallocate_fn)(void *) = header->owner.deallocate;
+    header->owner.deallocate = NULL;
+    if (deallocate_fn) deallocate_fn(header);
+}
+
+static void compute_object_set(GSValue *object, const char *key, GSValue value) {
+    api->object_set(object, key, value);
+    api->release(value);
+}
+
+static void compute_array_push(GSValue *array, GSValue value) {
+    api->array_push(array, value);
+    api->release(value);
+}
+
+static void compute_add_native(GSValue *object, const char *name, GSNativeFn fn) {
+    GSValue value = api->native(fn);
+    api->object_set(object, name, value);
+    api->release(value);
+}
+
+static int compute_core_api_ready(const GSNativeAPI *native_api) {
+    return native_api && native_api->abi_version == GSFE_MODULE_ABI_VERSION &&
+        native_api->null && native_api->number && native_api->string &&
+        native_api->object && native_api->array && native_api->native &&
+        native_api->copy && native_api->retain && native_api->release &&
+        native_api->array_push && native_api->array_count && native_api->array_get &&
+        native_api->object_set && native_api->cstring && native_api->number_value;
+}
+
+
 static int number_arg(GSValue *a, size_t n, size_t i, double *out) {
     if (i >= n || a[i].type != V_NUMBER) return 0;
     *out = api->number_value(a[i]);
@@ -56,9 +128,9 @@ static GSValue fn_tip(GSValue *a, size_t n) {
         (n >= 3 && !number_arg(a,n,2,&people)) || bill < 0 || pct < 0 || people < 1 || floor(people) != people) return api->null();
     GSValue out = api->object();
     double tip = bill * pct / 100.0;
-    api->object_set(&out, "tip", num(tip));
-    api->object_set(&out, "total", num(bill + tip));
-    api->object_set(&out, "per_person", num((bill + tip) / people));
+    compute_object_set(&out, "tip", num(tip));
+    compute_object_set(&out, "total", num(bill + tip));
+    compute_object_set(&out, "per_person", num((bill + tip) / people));
     return out;
 }
 
@@ -126,14 +198,14 @@ static GSValue fn_stats(GSValue *a, size_t n) {
     if (n < 1 || a[0].type != V_ARRAY) return api->null();
     size_t count = api->array_count(a[0]);
     if (count == 0 || count > 1000000 || count > SIZE_MAX / sizeof(double)) return api->null();
-    double *values = malloc(count * sizeof(*values));
+    double *values = compute_alloc(count * sizeof(*values));
     if (!values) return api->null();
     double sum = 0.0, mean = 0.0, m2 = 0.0, minv = INFINITY, maxv = -INFINITY;
     for (size_t i = 0; i < count; ++i) {
         GSValue v = api->array_get(a[0], i);
-        if (v.type != V_NUMBER) { free(values); return api->null(); }
+        if (v.type != V_NUMBER) { compute_free(values); return api->null(); }
         double x = api->number_value(v);
-        if (!isfinite(x)) { free(values); return api->null(); }
+        if (!isfinite(x)) { compute_free(values); return api->null(); }
         values[i] = x;
         sum += x;
         if (x < minv) minv = x;
@@ -145,16 +217,16 @@ static GSValue fn_stats(GSValue *a, size_t n) {
     qsort(values, count, sizeof(*values), compare_double);
     double median = count % 2 ? values[count / 2] : values[count / 2 - 1] / 2.0 + values[count / 2] / 2.0;
     GSValue out = api->object();
-    api->object_set(&out, "count", api->number((double)count));
-    api->object_set(&out, "sum", num(sum));
-    api->object_set(&out, "mean", num(mean));
-    api->object_set(&out, "min", num(minv));
-    api->object_set(&out, "max", num(maxv));
-    api->object_set(&out, "median", num(median));
-    api->object_set(&out, "range", num(maxv - minv));
-    api->object_set(&out, "variance", num(m2 / (double)count));
-    api->object_set(&out, "stddev", num(sqrt(m2 / (double)count)));
-    free(values);
+    compute_object_set(&out, "count", api->number((double)count));
+    compute_object_set(&out, "sum", num(sum));
+    compute_object_set(&out, "mean", num(mean));
+    compute_object_set(&out, "min", num(minv));
+    compute_object_set(&out, "max", num(maxv));
+    compute_object_set(&out, "median", num(median));
+    compute_object_set(&out, "range", num(maxv - minv));
+    compute_object_set(&out, "variance", num(m2 / (double)count));
+    compute_object_set(&out, "stddev", num(sqrt(m2 / (double)count)));
+    compute_free(values);
     return out;
 }
 
@@ -180,8 +252,8 @@ static GSValue fn_quadratic(GSValue *a, size_t n) {
     if (!isfinite(d) || d < 0.0) return api->null();
     double root = sqrt(d);
     GSValue out = api->array();
-    api->array_push(&out, num((-b - root)/(2.0*aa)));
-    api->array_push(&out, num((-b + root)/(2.0*aa)));
+    compute_array_push(&out, num((-b - root)/(2.0*aa)));
+    compute_array_push(&out, num((-b + root)/(2.0*aa)));
     return out;
 }
 
@@ -238,13 +310,13 @@ static int array_numbers(GSValue value, double **out, size_t *count) {
     if (value.type != V_ARRAY) return 0;
     size_t n = api->array_count(value);
     if (n > GS_SCI_MAX_ELEMENTS || n > SIZE_MAX / sizeof(double)) return 0;
-    double *p = n ? (double *)malloc(n * sizeof(double)) : NULL;
+    double *p = n ? (double *)compute_alloc(n * sizeof(double)) : NULL;
     if (n && !p) return 0;
     for (size_t i = 0; i < n; ++i) {
         GSValue item = api->array_get(value, i);
-        if (item.type != V_NUMBER) { free(p); return 0; }
+        if (item.type != V_NUMBER) { compute_free(p); return 0; }
         p[i] = api->number_value(item);
-        if (!isfinite(p[i])) { free(p); return 0; }
+        if (!isfinite(p[i])) { compute_free(p); return 0; }
     }
     *out = p; *count = n;
     return 1;
@@ -254,7 +326,7 @@ static GSValue number_array(const double *p, size_t n) {
     GSValue out = api->array();
     for (size_t i = 0; i < n; ++i) {
         if (!isfinite(p[i])) return api->null();
-        api->array_push(&out, api->number(p[i]));
+        compute_array_push(&out, api->number(p[i]));
     }
     return out;
 }
@@ -269,16 +341,16 @@ static int matrix_read(GSValue value, double **data, size_t *rows, size_t *cols)
     if (!c || c > GS_SCI_MAX_ELEMENTS || r > GS_SCI_MAX_ELEMENTS / c) return 0;
     size_t total = r * c;
     if (total > SIZE_MAX / sizeof(double)) return 0;
-    double *p = (double *)malloc(total * sizeof(double));
+    double *p = (double *)compute_alloc(total * sizeof(double));
     if (!p) return 0;
     for (size_t i = 0; i < r; ++i) {
         GSValue row = api->array_get(value, i);
-        if (row.type != V_ARRAY || api->array_count(row) != c) { free(p); return 0; }
+        if (row.type != V_ARRAY || api->array_count(row) != c) { compute_free(p); return 0; }
         for (size_t j = 0; j < c; ++j) {
             GSValue cell = api->array_get(row, j);
-            if (cell.type != V_NUMBER) { free(p); return 0; }
+            if (cell.type != V_NUMBER) { compute_free(p); return 0; }
             double x = api->number_value(cell);
-            if (!isfinite(x)) { free(p); return 0; }
+            if (!isfinite(x)) { compute_free(p); return 0; }
             p[i*c+j] = x;
         }
     }
@@ -293,9 +365,9 @@ static GSValue matrix_value(const double *p, size_t rows, size_t cols) {
         for (size_t j = 0; j < cols; ++j) {
             double x = p[i*cols+j];
             if (!isfinite(x)) return api->null();
-            api->array_push(&row, api->number(x));
+            compute_array_push(&row, api->number(x));
         }
-        api->array_push(&out, row);
+        compute_array_push(&out, row);
     }
     return out;
 }
@@ -305,7 +377,7 @@ static GSValue fn_mean(GSValue *a, size_t n) {
     if (n < 1 || !array_numbers(a[0], &v, &count) || !count) return api->null();
     double mean = 0.0;
     for (size_t i=0; i<count; ++i) mean += (v[i] - mean) / (double)(i+1);
-    free(v); return num(mean);
+    compute_free(v); return num(mean);
 }
 
 static GSValue fn_variance(GSValue *a, size_t n) {
@@ -317,69 +389,69 @@ static GSValue fn_variance(GSValue *a, size_t n) {
         mean += d / (double)(i+1);
         m2 += d * (v[i] - mean);
     }
-    free(v); return num(m2 / (double)count);
+    compute_free(v); return num(m2 / (double)count);
 }
 
 static GSValue fn_dot(GSValue *a, size_t n) {
     double *x=NULL, *y=NULL; size_t nx=0, ny=0;
     if (n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || !nx) {
-        free(x); free(y); return api->null();
+        compute_free(x); compute_free(y); return api->null();
     }
     double sum=0.0, correction=0.0;
     for (size_t i=0;i<nx;++i) {
         double term=x[i]*y[i]-correction, next=sum+term;
         correction=(next-sum)-term; sum=next;
     }
-    free(x); free(y); return num(sum);
+    compute_free(x); compute_free(y); return num(sum);
 }
 
 static GSValue fn_vector_add(GSValue *a, size_t n) {
     double *x=NULL,*y=NULL; size_t nx=0,ny=0;
     if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny) {
-        free(x);free(y);return api->null();
+        compute_free(x);compute_free(y);return api->null();
     }
     for(size_t i=0;i<nx;++i)x[i]+=y[i];
-    GSValue out=number_array(x,nx);free(x);free(y);return out;
+    GSValue out=number_array(x,nx);compute_free(x);compute_free(y);return out;
 }
 
 static GSValue fn_vector_sub(GSValue *a, size_t n) {
     double *x=NULL,*y=NULL; size_t nx=0,ny=0;
     if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny) {
-        free(x);free(y);return api->null();
+        compute_free(x);compute_free(y);return api->null();
     }
     for(size_t i=0;i<nx;++i)x[i]-=y[i];
-    GSValue out=number_array(x,nx);free(x);free(y);return out;
+    GSValue out=number_array(x,nx);compute_free(x);compute_free(y);return out;
 }
 
 static GSValue fn_vector_scale(GSValue *a, size_t n) {
     double *x=NULL, k; size_t nx=0;
-    if(n<2 || !array_numbers(a[0],&x,&nx) || !number_arg(a,n,1,&k)) {free(x);return api->null();}
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !number_arg(a,n,1,&k)) {compute_free(x);return api->null();}
     for(size_t i=0;i<nx;++i)x[i]*=k;
-    GSValue out=number_array(x,nx);free(x);return out;
+    GSValue out=number_array(x,nx);compute_free(x);return out;
 }
 
 static GSValue fn_norm(GSValue *a, size_t n) {
     double *x=NULL; size_t nx=0;
-    if(n<1 || !array_numbers(a[0],&x,&nx) || !nx) {free(x);return api->null();}
+    if(n<1 || !array_numbers(a[0],&x,&nx) || !nx) {compute_free(x);return api->null();}
     double scale=0.0, ssq=1.0;
     for(size_t i=0;i<nx;++i) {
         double z=fabs(x[i]);
         if(z!=0.0) { if(scale<z){double q=scale/z;ssq=1.0+ssq*q*q;scale=z;}
                      else {double q=z/scale;ssq+=q*q;} }
     }
-    free(x); return num(scale==0.0?0.0:scale*sqrt(ssq));
+    compute_free(x); return num(scale==0.0?0.0:scale*sqrt(ssq));
 }
 
 static GSValue fn_matrix_binary(GSValue *a, size_t n, int subtract) {
     double *x=NULL,*y=NULL; size_t xr=0,xc=0,yr=0,yc=0;
     if (n<2 || !matrix_read(a[0],&x,&xr,&xc) ||
         !matrix_read(a[1],&y,&yr,&yc) || xr!=yr || xc!=yc) {
-        free(x); free(y); return api->null();
+        compute_free(x); compute_free(y); return api->null();
     }
     size_t count=xr*xc;
     for (size_t i=0;i<count;++i) x[i]=subtract ? x[i]-y[i] : x[i]+y[i];
     GSValue out=matrix_value(x,xr,xc);
-    free(x); free(y); return out;
+    compute_free(x); compute_free(y); return out;
 }
 static GSValue fn_matrix_add(GSValue *a, size_t n) {
     return fn_matrix_binary(a,n,0);
@@ -393,10 +465,10 @@ static GSValue fn_matrix_vector(GSValue *a, size_t n) {
     double *m=NULL,*v=NULL; size_t r=0,c=0,nv=0;
     if (n<2 || !matrix_read(a[0],&m,&r,&c) ||
         !array_numbers(a[1],&v,&nv) || nv!=c) {
-        free(m); free(v); return api->null();
+        compute_free(m); compute_free(v); return api->null();
     }
-    double *out=(double*)calloc(r,sizeof(double));
-    if (!out) { free(m); free(v); return api->null(); }
+    double *out=(double*)compute_calloc(r,sizeof(double));
+    if (!out) { compute_free(m); compute_free(v); return api->null(); }
     for (size_t i=0;i<r;++i) {
         double sum=0.0, correction=0.0;
         for (size_t j=0;j<c;++j) {
@@ -408,7 +480,7 @@ static GSValue fn_matrix_vector(GSValue *a, size_t n) {
         out[i]=sum;
     }
     GSValue result=number_array(out,r);
-    free(m); free(v); free(out); return result;
+    compute_free(m); compute_free(v); compute_free(out); return result;
 }
 
 /* Determinant by Gaussian elimination with partial pivoting.
@@ -416,7 +488,7 @@ static GSValue fn_matrix_vector(GSValue *a, size_t n) {
 static GSValue fn_matrix_determinant(GSValue *a, size_t n) {
     double *m=NULL; size_t r=0,c=0;
     if (n<1 || !matrix_read(a[0],&m,&r,&c) || r!=c) {
-        free(m); return api->null();
+        compute_free(m); return api->null();
     }
     double det=1.0;
     int sign=1;
@@ -427,7 +499,7 @@ static GSValue fn_matrix_determinant(GSValue *a, size_t n) {
             double candidate=fabs(m[i*r+k]);
             if (candidate>best) { best=candidate; pivot=i; }
         }
-        if (best==0.0) { free(m); return api->number(0.0); }
+        if (best==0.0) { compute_free(m); return api->number(0.0); }
         if (pivot!=k) {
             for (size_t j=0;j<r;++j) {
                 double t=m[k*r+j]; m[k*r+j]=m[pivot*r+j]; m[pivot*r+j]=t;
@@ -436,13 +508,13 @@ static GSValue fn_matrix_determinant(GSValue *a, size_t n) {
         }
         double diagonal=m[k*r+k];
         det*=diagonal;
-        if (!isfinite(det)) { free(m); return api->null(); }
+        if (!isfinite(det)) { compute_free(m); return api->null(); }
         for (size_t i=k+1;i<r;++i) {
             double factor=m[i*r+k]/diagonal;
             for (size_t j=k+1;j<r;++j) m[i*r+j]-=factor*m[k*r+j];
         }
     }
-    free(m);
+    compute_free(m);
     return num(sign<0 ? -det : det);
 }
 
@@ -451,15 +523,15 @@ static GSValue fn_matrix_inverse(GSValue *a, size_t n) {
     double *m=NULL; size_t r=0,c=0;
     if (n<1 || !matrix_read(a[0],&m,&r,&c) || r!=c ||
         r>GS_SCI_MAX_ELEMENTS/2 || r>SIZE_MAX/(2*r*sizeof(double))) {
-        free(m); return api->null();
+        compute_free(m); return api->null();
     }
     size_t width=2*r, total=r*width;
     if (total>GS_SCI_MAX_ELEMENTS || total>SIZE_MAX/sizeof(double)) {
-        free(m); return api->null();
+        compute_free(m); return api->null();
     }
-    double *aug=(double*)calloc(total,sizeof(double));
-    double *scale=(double*)calloc(r,sizeof(double));
-    if (!aug || !scale) { free(m); free(aug); free(scale); return api->null(); }
+    double *aug=(double*)compute_calloc(total,sizeof(double));
+    double *scale=(double*)compute_calloc(r,sizeof(double));
+    if (!aug || !scale) { compute_free(m); compute_free(aug); compute_free(scale); return api->null(); }
     for (size_t i=0;i<r;++i) {
         for (size_t j=0;j<r;++j) {
             aug[i*width+j]=m[i*r+j];
@@ -467,7 +539,7 @@ static GSValue fn_matrix_inverse(GSValue *a, size_t n) {
         }
         aug[i*width+r+i]=1.0;
     }
-    free(m);
+    compute_free(m);
 
     for (size_t k=0;k<r;++k) {
         size_t pivot=k; double best=-1.0;
@@ -477,7 +549,7 @@ static GSValue fn_matrix_inverse(GSValue *a, size_t n) {
         }
         if (scale[pivot]==0.0 ||
             fabs(aug[pivot*width+k])<=DBL_EPSILON*scale[pivot]*(double)r) {
-            free(aug); free(scale); return api->null();
+            compute_free(aug); compute_free(scale); return api->null();
         }
         if (pivot!=k) {
             for (size_t j=0;j<width;++j) {
@@ -493,12 +565,12 @@ static GSValue fn_matrix_inverse(GSValue *a, size_t n) {
                 aug[i*width+j]-=factor*aug[k*width+j];
         }
     }
-    double *inverse=(double*)malloc(r*r*sizeof(double));
-    if (!inverse) { free(aug); free(scale); return api->null(); }
+    double *inverse=(double*)compute_alloc(r*r*sizeof(double));
+    if (!inverse) { compute_free(aug); compute_free(scale); return api->null(); }
     for (size_t i=0;i<r;++i) for (size_t j=0;j<r;++j)
         inverse[i*r+j]=aug[i*width+r+j];
     GSValue out=matrix_value(inverse,r,r);
-    free(inverse); free(aug); free(scale); return out;
+    compute_free(inverse); compute_free(aug); compute_free(scale); return out;
 }
 
 /* Numerical comparison using combined absolute and relative tolerances. */
@@ -525,10 +597,10 @@ static GSValue fn_benchmark_stats(GSValue *a, size_t n) {
         requested>(double)GS_SCI_MAX_ELEMENTS || floor(requested)!=requested)
         return api->null();
     size_t count=(size_t)requested;
-    double *values=(double*)malloc(count*sizeof(double));
+    double *values=(double*)compute_alloc(count*sizeof(double));
     if (!values) return api->null();
     clock_t begin=clock();
-    if (begin==(clock_t)-1) { free(values); return api->null(); }
+    if (begin==(clock_t)-1) { compute_free(values); return api->null(); }
     double mean=0.0,m2=0.0;
     for (size_t i=0;i<count;++i) {
         double x=(double)(i%1000);
@@ -542,37 +614,37 @@ static GSValue fn_benchmark_stats(GSValue *a, size_t n) {
         values[count/2-1]/2.0+values[count/2]/2.0;
     double minv=values[0],maxv=values[count-1];
     clock_t end=clock();
-    free(values);
+    compute_free(values);
     if (end==(clock_t)-1) return api->null();
     double elapsed=((double)(end-begin)*1000.0)/(double)CLOCKS_PER_SEC;
     GSValue out=api->object();
-    api->object_set(&out,"count",api->number((double)count));
-    api->object_set(&out,"elapsed_ms",num(elapsed));
-    api->object_set(&out,"mean",num(mean));
-    api->object_set(&out,"variance",num(m2/(double)count));
-    api->object_set(&out,"min",api->number(minv));
-    api->object_set(&out,"max",api->number(maxv));
-    api->object_set(&out,"median",api->number(median));
-    api->object_set(&out,"workload",api->string("generate + Welford statistics + qsort"));
+    compute_object_set(&out, "count", api->number((double)count));
+    compute_object_set(&out, "elapsed_ms", num(elapsed));
+    compute_object_set(&out, "mean", num(mean));
+    compute_object_set(&out, "variance", num(m2/(double)count));
+    compute_object_set(&out, "min", api->number(minv));
+    compute_object_set(&out, "max", api->number(maxv));
+    compute_object_set(&out, "median", api->number(median));
+    compute_object_set(&out, "workload", api->string("generate + Welford statistics + qsort"));
     return out;
 }
 
 static GSValue fn_transpose(GSValue *a, size_t n) {
     double *m=NULL;size_t r=0,c=0;
-    if(n<1 || !matrix_read(a[0],&m,&r,&c)){free(m);return api->null();}
-    double *t=(double*)malloc(r*c*sizeof(double));
-    if(!t){free(m);return api->null();}
+    if(n<1 || !matrix_read(a[0],&m,&r,&c)){compute_free(m);return api->null();}
+    double *t=(double*)compute_alloc(r*c*sizeof(double));
+    if(!t){compute_free(m);return api->null();}
     for(size_t i=0;i<r;++i)for(size_t j=0;j<c;++j)t[j*r+i]=m[i*c+j];
-    GSValue out=matrix_value(t,c,r);free(t);free(m);return out;
+    GSValue out=matrix_value(t,c,r);compute_free(t);compute_free(m);return out;
 }
 
 static GSValue fn_matmul(GSValue *a, size_t n) {
     double *x=NULL,*y=NULL;size_t ar=0,ac=0,br=0,bc=0;
     if(n<2 || !matrix_read(a[0],&x,&ar,&ac) || !matrix_read(a[1],&y,&br,&bc) || ac!=br ||
-       ar>GS_SCI_MAX_ELEMENTS/bc) {free(x);free(y);return api->null();}
+       ar>GS_SCI_MAX_ELEMENTS/bc) {compute_free(x);compute_free(y);return api->null();}
     size_t total=ar*bc;
-    double *z=(double*)calloc(total,sizeof(double));
-    if(!z){free(x);free(y);return api->null();}
+    double *z=(double*)compute_calloc(total,sizeof(double));
+    if(!z){compute_free(x);compute_free(y);return api->null();}
     for(size_t kk=0;kk<ac;kk+=GS_SCI_BLOCK)
       for(size_t ii=0;ii<ar;ii+=GS_SCI_BLOCK)
         for(size_t jj=0;jj<bc;jj+=GS_SCI_BLOCK) {
@@ -584,7 +656,7 @@ static GSValue fn_matmul(GSValue *a, size_t n) {
             for(size_t j=jj;j<jend;++j)z[i*bc+j]+=v*y[k*bc+j];
           }
         }
-    GSValue out=matrix_value(z,ar,bc);free(z);free(x);free(y);return out;
+    GSValue out=matrix_value(z,ar,bc);compute_free(z);compute_free(x);compute_free(y);return out;
 }
 
 static GSValue fn_zeros(GSValue *a, size_t n) {
@@ -594,19 +666,19 @@ static GSValue fn_zeros(GSValue *a, size_t n) {
        rd>GS_SCI_MAX_ELEMENTS || cd>GS_SCI_MAX_ELEMENTS ||
        rd>GS_SCI_MAX_ELEMENTS/cd) return api->null();
     size_t r=(size_t)rd,c=(size_t)cd,total=r*c;
-    double *p=(double*)calloc(total,sizeof(double));
+    double *p=(double*)compute_calloc(total,sizeof(double));
     if(!p)return api->null();
-    GSValue out=matrix_value(p,r,c);free(p);return out;
+    GSValue out=matrix_value(p,r,c);compute_free(p);return out;
 }
 
 static GSValue fn_identity(GSValue *a, size_t n) {
     double d;
     if(n<1 || !number_arg(a,n,0,&d) || d<1 || d>3162 || floor(d)!=d)return api->null();
     size_t k=(size_t)d;
-    double *p=(double*)calloc(k*k,sizeof(double));
+    double *p=(double*)compute_calloc(k*k,sizeof(double));
     if(!p)return api->null();
     for(size_t i=0;i<k;++i)p[i*k+i]=1.0;
-    GSValue out=matrix_value(p,k,k);free(p);return out;
+    GSValue out=matrix_value(p,k,k);compute_free(p);return out;
 }
 
 /* Solve A*x=b using scaled partial-pivot Gaussian elimination.
@@ -614,9 +686,9 @@ static GSValue fn_identity(GSValue *a, size_t n) {
 static GSValue fn_solve(GSValue *a, size_t n) {
     double *m=NULL,*b=NULL;size_t r=0,c=0,nb=0;
     if(n<2 || !matrix_read(a[0],&m,&r,&c) || r!=c ||
-       !array_numbers(a[1],&b,&nb) || nb!=r) {free(m);free(b);return api->null();}
-    double *scale=(double*)calloc(r,sizeof(double));
-    if(!scale){free(m);free(b);return api->null();}
+       !array_numbers(a[1],&b,&nb) || nb!=r) {compute_free(m);compute_free(b);return api->null();}
+    double *scale=(double*)compute_calloc(r,sizeof(double));
+    if(!scale){compute_free(m);compute_free(b);return api->null();}
     for(size_t i=0;i<r;++i)for(size_t j=0;j<r;++j)
         if(fabs(m[i*r+j])>scale[i])scale[i]=fabs(m[i*r+j]);
     for(size_t k=0;k<r;++k) {
@@ -627,7 +699,7 @@ static GSValue fn_solve(GSValue *a, size_t n) {
         }
         if(scale[pivot]==0.0 ||
            fabs(m[pivot*r+k])<=DBL_EPSILON*scale[pivot]*(double)r) {
-            free(m);free(b);free(scale);return api->null();
+            compute_free(m);compute_free(b);compute_free(scale);return api->null();
         }
         if(pivot!=k) {
             for(size_t j=0;j<r;++j){double t=m[k*r+j];m[k*r+j]=m[pivot*r+j];m[pivot*r+j]=t;}
@@ -644,9 +716,9 @@ static GSValue fn_solve(GSValue *a, size_t n) {
         size_t i=ii-1;double v=b[i];
         for(size_t j=i+1;j<r;++j)v-=m[i*r+j]*b[j];
         b[i]=v/m[i*r+i];
-        if(!isfinite(b[i])){free(m);free(b);free(scale);return api->null();}
+        if(!isfinite(b[i])){compute_free(m);compute_free(b);compute_free(scale);return api->null();}
     }
-    GSValue out=number_array(b,r);free(m);free(b);free(scale);return out;
+    GSValue out=number_array(b,r);compute_free(m);compute_free(b);compute_free(scale);return out;
 }
 
 /* Composite trapezoidal integration and first derivative from sampled data.
@@ -654,32 +726,32 @@ static GSValue fn_solve(GSValue *a, size_t n) {
 static GSValue fn_integrate(GSValue *a, size_t n) {
     double *x=NULL,*y=NULL;size_t nx=0,ny=0;
     if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || nx<2) {
-        free(x);free(y);return api->null();
+        compute_free(x);compute_free(y);return api->null();
     }
     double total=0.0,comp=0.0;
     for(size_t i=1;i<nx;++i) {
         double dx=x[i]-x[i-1];
-        if(dx<0.0){free(x);free(y);return api->null();}
+        if(dx<0.0){compute_free(x);compute_free(y);return api->null();}
         double area=dx*(y[i]+y[i-1])*0.5;
         double q=area-comp,t=total+q;comp=(t-total)-q;total=t;
     }
-    free(x);free(y);return num(total);
+    compute_free(x);compute_free(y);return num(total);
 }
 
 static GSValue fn_differentiate(GSValue *a, size_t n) {
     double *x=NULL,*y=NULL;size_t nx=0,ny=0;
     if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || nx<2) {
-        free(x);free(y);return api->null();
+        compute_free(x);compute_free(y);return api->null();
     }
-    double *d=(double*)malloc(nx*sizeof(double));
-    if(!d){free(x);free(y);return api->null();}
+    double *d=(double*)compute_alloc(nx*sizeof(double));
+    if(!d){compute_free(x);compute_free(y);return api->null();}
     for(size_t i=0;i<nx;++i) {
         size_t lo=i?i-1:i, hi=i+1<nx?i+1:i;
         double dx=x[hi]-x[lo];
-        if(dx==0.0 || dx<0.0){free(x);free(y);free(d);return api->null();}
+        if(dx==0.0 || dx<0.0){compute_free(x);compute_free(y);compute_free(d);return api->null();}
         d[i]=(y[hi]-y[lo])/dx;
     }
-    GSValue out=number_array(d,nx);free(x);free(y);free(d);return out;
+    GSValue out=number_array(d,nx);compute_free(x);compute_free(y);compute_free(d);return out;
 }
 
 static GSValue fn_linspace(GSValue *a, size_t n) {
@@ -687,11 +759,11 @@ static GSValue fn_linspace(GSValue *a, size_t n) {
     if(n<3 || !number_arg(a,n,0,&start) || !number_arg(a,n,1,&end) ||
        !number_arg(a,n,2,&nd) || nd<1 || nd>GS_SCI_MAX_ELEMENTS || floor(nd)!=nd)return api->null();
     size_t count=(size_t)nd;
-    double *p=(double*)malloc(count*sizeof(double));
+    double *p=(double*)compute_alloc(count*sizeof(double));
     if(!p)return api->null();
     if(count==1)p[0]=start;
     else for(size_t i=0;i<count;++i)p[i]=start+(end-start)*((double)i/(double)(count-1));
-    GSValue out=number_array(p,count);free(p);return out;
+    GSValue out=number_array(p,count);compute_free(p);return out;
 }
 
 /* Deterministic, explicitly seedable per-module PRNG. This is for simulation,
@@ -722,13 +794,13 @@ static GSValue fn_random_array(GSValue *a, size_t n) {
     if(n<1 || !number_arg(a,n,0,&nd) || nd<0 || nd>GS_SCI_MAX_ELEMENTS || floor(nd)!=nd ||
        (n>=2 && !number_arg(a,n,1,&lo)) || (n>=3 && !number_arg(a,n,2,&hi)))return api->null();
     if(lo>hi){double t=lo;lo=hi;hi=t;}
-    size_t count=(size_t)nd;double *p=count?(double*)malloc(count*sizeof(double)):NULL;
+    size_t count=(size_t)nd;double *p=count?(double*)compute_alloc(count*sizeof(double)):NULL;
     if(count&&!p)return api->null();
     for(size_t i=0;i<count;++i) {
         double unit=(double)(gs_rng_next()>>11)*(1.0/9007199254740992.0);
         p[i]=lo+(hi-lo)*unit;
     }
-    GSValue out=number_array(p,count);free(p);return out;
+    GSValue out=number_array(p,count);compute_free(p);return out;
 }
 
 
@@ -750,10 +822,10 @@ static GSValue fn_shape(GSValue *a, size_t n) {
             GSValue row = api->array_get(a[0], i);
             if (row.type != V_ARRAY || api->array_count(row) != cols) return api->null();
         }
-        api->array_push(&out, api->number((double)rows));
-        api->array_push(&out, api->number((double)cols));
+        compute_array_push(&out, api->number((double)rows));
+        compute_array_push(&out, api->number((double)cols));
     } else {
-        api->array_push(&out, api->number((double)rows));
+        compute_array_push(&out, api->number((double)rows));
     }
     return out;
 }
@@ -765,11 +837,11 @@ static GSValue fn_flatten(GSValue *a, size_t n) {
         size_t count = 0;
         if (!array_numbers(a[0], &m, &count)) return api->null();
         GSValue out = number_array(m, count);
-        free(m);
+        compute_free(m);
         return out;
     }
     GSValue out = number_array(m, r*c);
-    free(m);
+    compute_free(m);
     return out;
 }
 
@@ -781,10 +853,10 @@ static GSValue fn_reshape(GSValue *a, size_t n) {
         rd < 1 || cd < 1 || floor(rd) != rd || floor(cd) != cd ||
         rd > GS_SCI_MAX_ELEMENTS || cd > GS_SCI_MAX_ELEMENTS ||
         rd > GS_SCI_MAX_ELEMENTS/cd || (size_t)rd*(size_t)cd != count) {
-        free(v); return api->null();
+        compute_free(v); return api->null();
     }
     GSValue out = matrix_value(v, (size_t)rd, (size_t)cd);
-    free(v);
+    compute_free(v);
     return out;
 }
 
@@ -796,11 +868,11 @@ static GSValue fn_full(GSValue *a, size_t n) {
         rd > GS_SCI_MAX_ELEMENTS || cd > GS_SCI_MAX_ELEMENTS ||
         rd > GS_SCI_MAX_ELEMENTS/cd) return api->null();
     size_t r=(size_t)rd, c=(size_t)cd, total=r*c;
-    double *p=(double*)malloc(total*sizeof(double));
+    double *p=(double*)compute_alloc(total*sizeof(double));
     if (!p) return api->null();
     for (size_t i=0;i<total;++i) p[i]=fill;
     GSValue out=matrix_value(p,r,c);
-    free(p);
+    compute_free(p);
     return out;
 }
 
@@ -811,11 +883,11 @@ static GSValue fn_ones(GSValue *a, size_t n) {
         rd > GS_SCI_MAX_ELEMENTS || cd > GS_SCI_MAX_ELEMENTS ||
         rd > GS_SCI_MAX_ELEMENTS/cd) return api->null();
     size_t r=(size_t)rd, c=(size_t)cd, total=r*c;
-    double *p=(double*)malloc(total*sizeof(double));
+    double *p=(double*)compute_alloc(total*sizeof(double));
     if (!p) return api->null();
     for (size_t i=0;i<total;++i) p[i]=1.0;
     GSValue out=matrix_value(p,r,c);
-    free(p);
+    compute_free(p);
     return out;
 }
 
@@ -833,11 +905,11 @@ static GSValue fn_arange(GSValue *a, size_t n) {
     if (!isfinite(span) || span > (double)GS_SCI_MAX_ELEMENTS)
         return api->null();
     size_t count=span > 0.0 ? (size_t)ceil(span) : 0;
-    double *p=count?(double*)malloc(count*sizeof(double)):NULL;
+    double *p=count?(double*)compute_alloc(count*sizeof(double)):NULL;
     if (count && !p) return api->null();
     for (size_t i=0;i<count;++i) p[i]=start+(double)i*step;
     GSValue out=number_array(p,count);
-    free(p);
+    compute_free(p);
     return out;
 }
 
@@ -866,7 +938,7 @@ static GSValue unary_array(GSValue *a, size_t n, enum GSUnaryOp op) {
     if (n<1 || !array_numbers(a[0],&v,&count)) return api->null();
     for (size_t i=0;i<count;++i) v[i]=unary_apply(v[i],op);
     GSValue out=number_array(v,count);
-    free(v);
+    compute_free(v);
     return out;
 }
 #define GS_UNARY_FN(name, op) \
@@ -903,21 +975,21 @@ static GSValue binary_array(GSValue *a, size_t n, enum GSBinaryOp op) {
     int xa=a[0].type==V_ARRAY, ya=a[1].type==V_ARRAY;
     double *x=NULL,*y=NULL; size_t nx=0,ny=0;
     if (xa && !array_numbers(a[0],&x,&nx)) return api->null();
-    if (ya && !array_numbers(a[1],&y,&ny)) { free(x); return api->null(); }
+    if (ya && !array_numbers(a[1],&y,&ny)) { compute_free(x); return api->null(); }
     double sx=0.0, sy=0.0;
-    if (!xa && !number_arg(a,n,0,&sx)) { free(x); free(y); return api->null(); }
-    if (!ya && !number_arg(a,n,1,&sy)) { free(x); free(y); return api->null(); }
+    if (!xa && !number_arg(a,n,0,&sx)) { compute_free(x); compute_free(y); return api->null(); }
+    if (!ya && !number_arg(a,n,1,&sy)) { compute_free(x); compute_free(y); return api->null(); }
     if (!xa && !ya) return num(binary_apply(sx,sy,op));
-    if (xa && ya && nx!=ny) { free(x); free(y); return api->null(); }
+    if (xa && ya && nx!=ny) { compute_free(x); compute_free(y); return api->null(); }
     size_t count=xa?nx:ny;
-    double *outv=count?(double*)malloc(count*sizeof(double)):NULL;
-    if (count && !outv) { free(x); free(y); return api->null(); }
+    double *outv=count?(double*)compute_alloc(count*sizeof(double)):NULL;
+    if (count && !outv) { compute_free(x); compute_free(y); return api->null(); }
     for (size_t i=0;i<count;++i) {
         double vx=xa?x[i]:sx, vy=ya?y[i]:sy;
         outv[i]=binary_apply(vx,vy,op);
     }
     GSValue out=number_array(outv,count);
-    free(x); free(y); free(outv);
+    compute_free(x); compute_free(y); compute_free(outv);
     return out;
 }
 #define GS_BINARY_FN(name, op) \
@@ -935,53 +1007,53 @@ static GSValue fn_cumsum(GSValue *a, size_t n) {
     if(n<1 || !array_numbers(a[0],&v,&count)) return api->null();
     double total=0.0;
     for(size_t i=0;i<count;++i) { total+=v[i]; v[i]=total; }
-    GSValue out=number_array(v,count); free(v); return out;
+    GSValue out=number_array(v,count); compute_free(v); return out;
 }
 static GSValue fn_product(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
     if(n<1 || !array_numbers(a[0],&v,&count)) return api->null();
     double total=1.0;
     for(size_t i=0;i<count;++i) total*=v[i];
-    free(v); return num(total);
+    compute_free(v); return num(total);
 }
 static GSValue fn_std(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
-    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { free(v); return api->null(); }
+    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { compute_free(v); return api->null(); }
     double mean=0.0,m2=0.0;
     for(size_t i=0;i<count;++i) {
         double d=v[i]-mean; mean+=d/(double)(i+1); m2+=d*(v[i]-mean);
     }
-    free(v); return num(sqrt(m2/(double)count));
+    compute_free(v); return num(sqrt(m2/(double)count));
 }
 static GSValue fn_sort(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
     if(n<1 || !array_numbers(a[0],&v,&count)) return api->null();
     qsort(v,count,sizeof(*v),compare_double);
-    GSValue out=number_array(v,count); free(v); return out;
+    GSValue out=number_array(v,count); compute_free(v); return out;
 }
 static GSValue fn_clip(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0; double lo,hi;
     if(n<3 || !array_numbers(a[0],&v,&count) ||
        !number_arg(a,n,1,&lo) || !number_arg(a,n,2,&hi) || lo>hi) {
-        free(v); return api->null();
+        compute_free(v); return api->null();
     }
     for(size_t i=0;i<count;++i) { if(v[i]<lo)v[i]=lo; else if(v[i]>hi)v[i]=hi; }
-    GSValue out=number_array(v,count); free(v); return out;
+    GSValue out=number_array(v,count); compute_free(v); return out;
 }
 static GSValue fn_matrix_trace(GSValue *a, size_t n) {
     double *m=NULL; size_t r=0,c=0;
-    if(n<1 || !matrix_read(a[0],&m,&r,&c) || r!=c) { free(m); return api->null(); }
+    if(n<1 || !matrix_read(a[0],&m,&r,&c) || r!=c) { compute_free(m); return api->null(); }
     double sum=0.0;
     for(size_t i=0;i<r;++i) sum+=m[i*r+i];
-    free(m); return num(sum);
+    compute_free(m); return num(sum);
 }
 static GSValue fn_matrix_scale(GSValue *a, size_t n) {
     double *m=NULL; size_t r=0,c=0; double k;
     if(n<2 || !matrix_read(a[0],&m,&r,&c) || !number_arg(a,n,1,&k)) {
-        free(m); return api->null();
+        compute_free(m); return api->null();
     }
     for(size_t i=0;i<r*c;++i) m[i]*=k;
-    GSValue out=matrix_value(m,r,c); free(m); return out;
+    GSValue out=matrix_value(m,r,c); compute_free(m); return out;
 }
 static GSValue fn_diag(GSValue *a, size_t n) {
     if(n<1 || a[0].type!=V_ARRAY) return api->null();
@@ -990,19 +1062,19 @@ static GSValue fn_diag(GSValue *a, size_t n) {
         double *m=NULL; size_t r=0,c=0;
         if(!matrix_read(a[0],&m,&r,&c)) return api->null();
         size_t d=r<c?r:c;
-        double *v=d?(double*)malloc(d*sizeof(double)):NULL;
-        if(d&&!v){free(m);return api->null();}
+        double *v=d?(double*)compute_alloc(d*sizeof(double)):NULL;
+        if(d&&!v){compute_free(m);return api->null();}
         for(size_t i=0;i<d;++i)v[i]=m[i*c+i];
-        GSValue out=number_array(v,d);free(v);free(m);return out;
+        GSValue out=number_array(v,d);compute_free(v);compute_free(m);return out;
     }
     double *v=NULL; size_t count=0;
     if(!array_numbers(a[0],&v,&count) || !count ||
-       count>GS_SCI_MAX_ELEMENTS/count) { free(v); return api->null(); }
-    double *m=(double*)calloc(count*count,sizeof(double));
-    if(!m){free(v);return api->null();}
+       count>GS_SCI_MAX_ELEMENTS/count) { compute_free(v); return api->null(); }
+    double *m=(double*)compute_calloc(count*count,sizeof(double));
+    if(!m){compute_free(v);return api->null();}
     for(size_t i=0;i<count;++i)m[i*count+i]=v[i];
     GSValue out=matrix_value(m,count,count);
-    free(v);free(m);return out;
+    compute_free(v);compute_free(m);return out;
 }
 static GSValue fn_eye(GSValue *a, size_t n) {
     return fn_identity(a,n);
@@ -1010,129 +1082,361 @@ static GSValue fn_eye(GSValue *a, size_t n) {
 
 static GSValue fn_array_max(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
-    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { free(v); return api->null(); }
+    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { compute_free(v); return api->null(); }
     double result=v[0];
     for(size_t i=1;i<count;++i) if(v[i]>result) result=v[i];
-    free(v); return num(result);
+    compute_free(v); return num(result);
 }
 static GSValue fn_array_min(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
-    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { free(v); return api->null(); }
+    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { compute_free(v); return api->null(); }
     double result=v[0];
     for(size_t i=1;i<count;++i) if(v[i]<result) result=v[i];
-    free(v); return num(result);
+    compute_free(v); return num(result);
 }
 static GSValue fn_argmax(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
-    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { free(v); return api->null(); }
+    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { compute_free(v); return api->null(); }
     size_t best=0;
     for(size_t i=1;i<count;++i) if(v[i]>v[best]) best=i;
-    free(v); return api->number((double)best);
+    compute_free(v); return api->number((double)best);
 }
 static GSValue fn_argmin(GSValue *a, size_t n) {
     double *v=NULL; size_t count=0;
-    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { free(v); return api->null(); }
+    if(n<1 || !array_numbers(a[0],&v,&count) || !count) { compute_free(v); return api->null(); }
     size_t best=0;
     for(size_t i=1;i<count;++i) if(v[i]<v[best]) best=i;
-    free(v); return api->number((double)best);
+    compute_free(v); return api->number((double)best);
+}
+
+
+
+/* -------------------------------------------------------------------------
+ * gs_compute 1.0.4 extended numerical/statistical toolkit.
+ * ------------------------------------------------------------------------- */
+static GSValue fn_median(GSValue *a,size_t n) {
+    double *v=NULL; size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || !k){compute_free(v);return api->null();}
+    qsort(v,k,sizeof(double),compare_double);
+    double x=k%2?v[k/2]:v[k/2-1]/2.0+v[k/2]/2.0;
+    compute_free(v);return num(x);
+}
+static GSValue fn_quantile(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;double q;
+    if(n<2 || !array_numbers(a[0],&v,&k) || !k || !number_arg(a,n,1,&q) || q<0 || q>1){compute_free(v);return api->null();}
+    qsort(v,k,sizeof(double),compare_double);
+    double pos=q*(double)(k-1),lo=floor(pos),t=pos-lo;
+    size_t i=(size_t)lo,j=i+1<k?i+1:i;
+    double result=v[i]+(v[j]-v[i])*t;
+    compute_free(v);return num(result);
+}
+static GSValue fn_sample_variance(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || k<2){compute_free(v);return api->null();}
+    double mean=0,m2=0;
+    for(size_t i=0;i<k;++i){double d=v[i]-mean;mean+=d/(double)(i+1);m2+=d*(v[i]-mean);}
+    compute_free(v);return num(m2/(double)(k-1));
+}
+static GSValue fn_covariance(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || nx<2){compute_free(x);compute_free(y);return api->null();}
+    double mx=0,my=0,c=0;
+    for(size_t i=0;i<nx;++i){double dx=x[i]-mx,dy=y[i]-my;mx+=dx/(double)(i+1);my+=dy/(double)(i+1);c+=dx*(y[i]-my);}
+    double divisor=(n>=3 && api->truthy(a[2]))?(double)(nx-1):(double)nx;
+    compute_free(x);compute_free(y);return num(c/divisor);
+}
+static GSValue fn_correlation(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || nx<2){compute_free(x);compute_free(y);return api->null();}
+    double mx=0,my=0,sxx=0,syy=0,sxy=0;
+    for(size_t i=0;i<nx;++i){double dx=x[i]-mx,dy=y[i]-my;mx+=dx/(double)(i+1);my+=dy/(double)(i+1);sxx+=dx*(x[i]-mx);syy+=dy*(y[i]-my);sxy+=dx*(y[i]-my);}
+    compute_free(x);compute_free(y);
+    if(sxx<=0 || syy<=0)return api->null();
+    return num(sxy/sqrt(sxx*syy));
+}
+static GSValue fn_normalize(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || !k){compute_free(v);return api->null();}
+    double lo=v[0],hi=v[0];
+    for(size_t i=1;i<k;++i){if(v[i]<lo)lo=v[i];if(v[i]>hi)hi=v[i];}
+    if(hi==lo){for(size_t i=0;i<k;++i)v[i]=0.0;}
+    else for(size_t i=0;i<k;++i)v[i]=(v[i]-lo)/(hi-lo);
+    GSValue out=number_array(v,k);compute_free(v);return out;
+}
+static GSValue fn_zscore(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || !k){compute_free(v);return api->null();}
+    double mean=0,m2=0;
+    for(size_t i=0;i<k;++i){double d=v[i]-mean;mean+=d/(double)(i+1);m2+=d*(v[i]-mean);}
+    double sd=sqrt(m2/(double)k);
+    if(sd==0){compute_free(v);return api->null();}
+    for(size_t i=0;i<k;++i)v[i]=(v[i]-mean)/sd;
+    GSValue out=number_array(v,k);compute_free(v);return out;
+}
+static GSValue fn_softmax(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || !k){compute_free(v);return api->null();}
+    double mx=v[0];for(size_t i=1;i<k;++i)if(v[i]>mx)mx=v[i];
+    double total=0;for(size_t i=0;i<k;++i){v[i]=exp(v[i]-mx);total+=v[i];}
+    if(!isfinite(total)||total==0){compute_free(v);return api->null();}
+    for(size_t i=0;i<k;++i)v[i]/=total;
+    GSValue out=number_array(v,k);compute_free(v);return out;
+}
+static GSValue fn_entropy(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;
+    if(n<1 || !array_numbers(a[0],&v,&k) || !k){compute_free(v);return api->null();}
+    double total=0;for(size_t i=0;i<k;++i){if(v[i]<0){compute_free(v);return api->null();}total+=v[i];}
+    if(total<=0){compute_free(v);return api->null();}
+    double h=0;for(size_t i=0;i<k;++i)if(v[i]>0){double p=v[i]/total;h-=p*log2(p);}
+    compute_free(v);return num(h);
+}
+static GSValue fn_moving_average(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;double wd;
+    if(n<2 || !array_numbers(a[0],&v,&k) || !number_arg(a,n,1,&wd) || wd<1 || floor(wd)!=wd || wd>(double)k){compute_free(v);return api->null();}
+    size_t w=(size_t)wd,outn=k-w+1;double *outv=(double*)compute_alloc(outn*sizeof(double));
+    if(!outv){compute_free(v);return api->null();}
+    double sum=0;for(size_t i=0;i<w;++i)sum+=v[i];outv[0]=sum/(double)w;
+    for(size_t i=w;i<k;++i){sum+=v[i]-v[i-w];outv[i-w+1]=sum/(double)w;}
+    GSValue out=number_array(outv,outn);compute_free(v);compute_free(outv);return out;
+}
+static GSValue fn_convolve(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || !nx || !ny || nx>GS_SCI_MAX_ELEMENTS-ny+1){compute_free(x);compute_free(y);return api->null();}
+    size_t count=nx+ny-1;double *z=(double*)compute_calloc(count,sizeof(double));
+    if(!z){compute_free(x);compute_free(y);return api->null();}
+    for(size_t i=0;i<nx;++i)for(size_t j=0;j<ny;++j)z[i+j]+=x[i]*y[j];
+    GSValue out=number_array(z,count);compute_free(x);compute_free(y);compute_free(z);return out;
+}
+static GSValue fn_histogram(GSValue *a,size_t n) {
+    double *v=NULL;size_t k=0;double bd,lo,hi;
+    if(n<2 || !array_numbers(a[0],&v,&k) || !k || !number_arg(a,n,1,&bd) || bd<1 || bd>100000 || floor(bd)!=bd){compute_free(v);return api->null();}
+    size_t bins=(size_t)bd;lo=v[0];hi=v[0];
+    for(size_t i=1;i<k;++i){if(v[i]<lo)lo=v[i];if(v[i]>hi)hi=v[i];}
+    if(n>=3 && !number_arg(a,n,2,&lo)){compute_free(v);return api->null();}
+    if(n>=4 && !number_arg(a,n,3,&hi)){compute_free(v);return api->null();}
+    if(!(hi>lo)){compute_free(v);return api->null();}
+    double *counts=(double*)compute_calloc(bins,sizeof(double));
+    if(!counts){compute_free(v);return api->null();}
+    for(size_t i=0;i<k;++i)if(v[i]>=lo && v[i]<=hi){
+        size_t b=v[i]==hi?bins-1:(size_t)((v[i]-lo)/(hi-lo)*(double)bins);
+        if(b<bins)counts[b]+=1.0;
+    }
+    GSValue out=api->object(),arr=number_array(counts,bins);
+    compute_object_set(&out, "counts", arr);
+    compute_object_set(&out, "min", api->number(lo));
+    compute_object_set(&out, "max", api->number(hi));
+    compute_object_set(&out, "bin_width", api->number((hi-lo)/(double)bins));
+    compute_object_set(&out, "sample_count", api->number((double)k));
+    compute_free(v);compute_free(counts);return out;
+}
+static GSValue fn_poly_eval(GSValue *a,size_t n) {
+    double *c=NULL;size_t k=0;double x;
+    if(n<2 || !array_numbers(a[0],&c,&k) || !k || !number_arg(a,n,1,&x)){compute_free(c);return api->null();}
+    double y=0;for(size_t i=0;i<k;++i)y=y*x+c[i];
+    compute_free(c);return num(y);
+}
+static GSValue fn_poly_derivative(GSValue *a,size_t n) {
+    double *c=NULL;size_t k=0;double x;
+    if(n<2 || !array_numbers(a[0],&c,&k) || !k || !number_arg(a,n,1,&x)){compute_free(c);return api->null();}
+    double y=0;for(size_t i=0;i+1<k;++i)y=y*x+c[i]*(double)(k-1-i);
+    compute_free(c);return num(y);
+}
+static GSValue fn_root_bisect(GSValue *a,size_t n) {
+    double *c=NULL;size_t k=0;double lo,hi,iters=100;
+    if(n<3 || !array_numbers(a[0],&c,&k) || !k || !number_arg(a,n,1,&lo) || !number_arg(a,n,2,&hi) ||
+       (n>=4 && !number_arg(a,n,3,&iters)) || lo>=hi || iters<1 || iters>10000 || floor(iters)!=iters){compute_free(c);return api->null();}
+    double flo=0,fhi=0;for(size_t i=0;i<k;++i){flo=flo*lo+c[i];fhi=fhi*hi+c[i];}
+    if(flo==0){compute_free(c);return num(lo);}if(fhi==0){compute_free(c);return num(hi);}
+    if((flo>0)==(fhi>0)){compute_free(c);return api->null();}
+    for(size_t i=0;i<(size_t)iters;++i){
+        double mid=lo+(hi-lo)*0.5,fm=0;for(size_t j=0;j<k;++j)fm=fm*mid+c[j];
+        if(fm==0 || fabs(hi-lo)<=1e-12*fmax(1.0,fabs(mid))){lo=hi=mid;break;}
+        if((fm>0)==(flo>0)){lo=mid;flo=fm;}else{hi=mid;fhi=fm;}
+    }
+    double root=lo+(hi-lo)*0.5;compute_free(c);return num(root);
+}
+static GSValue fn_simpson(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || nx<2){compute_free(x);compute_free(y);return api->null();}
+    double total=0;size_t i=0;
+    for(;i+2<nx;i+=2){
+        double h0=x[i+1]-x[i],h1=x[i+2]-x[i+1];
+        if(h0<=0 || h1<=0){compute_free(x);compute_free(y);return api->null();}
+        double h=h0+h1;
+        total+=h/6.0*(y[i]*(2.0-h1/h0)+y[i+1]*(h*h/(h0*h1))+y[i+2]*(2.0-h0/h1));
+    }
+    if(i+1<nx){
+        double h=x[i+1]-x[i];if(h<=0){compute_free(x);compute_free(y);return api->null();}
+        total+=h*(y[i]+y[i+1])*0.5;
+    }
+    compute_free(x);compute_free(y);return num(total);
+}
+static GSValue fn_cross(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=3 || ny!=3){compute_free(x);compute_free(y);return api->null();}
+    double z[3]={x[1]*y[2]-x[2]*y[1],x[2]*y[0]-x[0]*y[2],x[0]*y[1]-x[1]*y[0]};
+    GSValue out=number_array(z,3);compute_free(x);compute_free(y);return out;
+}
+static GSValue fn_distance(GSValue *a,size_t n) {
+    double *x=NULL,*y=NULL;size_t nx=0,ny=0;
+    if(n<2 || !array_numbers(a[0],&x,&nx) || !array_numbers(a[1],&y,&ny) || nx!=ny || !nx){compute_free(x);compute_free(y);return api->null();}
+    double scale=0,ssq=1;
+    for(size_t i=0;i<nx;++i){double z=fabs(x[i]-y[i]);if(z){if(scale<z){double q=scale/z;ssq=1+ssq*q*q;scale=z;}else{double q=z/scale;ssq+=q*q;}}}
+    compute_free(x);compute_free(y);return num(scale==0?0:scale*sqrt(ssq));
+}
+static GSValue fn_sigmoid(GSValue *a,size_t n) {
+    double x;if(n<1 || !number_arg(a,n,0,&x))return api->null();
+    if(x>=0){double z=exp(-x);return num(1.0/(1.0+z));}
+    double z=exp(x);return num(z/(1.0+z));
+}
+
+
+static GSValue fn_collect_cycles(GSValue *args, size_t count) {
+    (void)args; (void)count;
+    if (!compute_memory_api_ready() ||
+        api->memory.struct_size < offsetof(GSMemoryAPI, collect) + sizeof(api->memory.collect) ||
+        !api->memory.collect) return api->null();
+    return api->number((double)api->memory.collect());
+}
+
+static GSValue fn_memory_stats(GSValue *args, size_t count) {
+    (void)args; (void)count;
+    GSValue out = api->object();
+    compute_object_set(&out, "vm_memory_api", api->boolean(compute_memory_api_ready()));
+    if (compute_memory_api_ready() &&
+        api->memory.struct_size >= offsetof(GSMemoryAPI, tracked_count) + sizeof(api->memory.tracked_count) &&
+        api->memory.tracked_count) {
+        compute_object_set(&out, "tracked_vm_objects",
+                           api->number((double)api->memory.tracked_count()));
+    }
+    compute_object_set(&out, "scratch_allocator",
+                       api->string(compute_memory_api_ready() ? "greenServeFE VM memory API" : "C heap fallback"));
+    compute_object_set(&out, "scratch_allocations",
+                       api->string("temporary numeric buffers are released before each native call returns"));
+    return out;
 }
 
 static GSValue fn_info(GSValue *a, size_t n) {
     (void)a; (void)n;
     GSValue out=api->object();
-    api->object_set(&out,"name",api->string("gs_compute"));
-    api->object_set(&out,"version",api->string("2.1.0"));
-    api->object_set(&out,"backend",api->string("native C CPU"));
-    api->object_set(&out,"numeric_type",api->string("IEEE-754 double"));
-    api->object_set(&out,"status",api->string("NumPy-inspired native numerical API: array construction and shape utilities, elementwise math, reductions, sorting, statistics, vectors, matrix algebra, linear systems, numerical calculus, unit conversion, and reproducible random sampling"));
+    compute_object_set(&out, "name", api->string("gs_compute"));
+    compute_object_set(&out, "version", api->string("1.0.4"));
+    compute_object_set(&out, "backend", api->string("native C CPU"));
+    compute_object_set(&out, "numeric_type", api->string("IEEE-754 double"));
+    compute_object_set(&out, "vm_memory_api", api->boolean(compute_memory_api_ready()));
+    compute_object_set(&out, "garbage_collection", api->string("VM reference counting and cycle collection; explicit collect_cycles export"));
+    compute_object_set(&out, "scratch_memory", api->string("VM allocator-backed temporary buffers with matched deallocation"));
+    compute_object_set(&out, "status", api->string("greenServeFE native compute toolkit 1.0.4: statistics, probability, data preparation, signal operations, polynomial tools, numerical integration, vectors, matrices, linear algebra, array math, unit conversion, and reproducible random sampling"));
     return out;
 }
 
 GSValue greenServeFE_module_init(const GSNativeAPI *native_api) {
-    if (!native_api || native_api->abi_version != GSFE_MODULE_ABI_VERSION) return (GSValue){0};
+    if (!compute_core_api_ready(native_api)) return native_api ? native_api->null() : (GSValue){0};
     api=native_api;
     GSValue m=api->object();
-    api->object_set(&m,"info",api->native(fn_info));
-    api->object_set(&m,"percent",api->native(fn_percent));
-    api->object_set(&m,"percent_change",api->native(fn_percent_change));
-    api->object_set(&m,"discount",api->native(fn_discount));
-    api->object_set(&m,"tax",api->native(fn_tax));
-    api->object_set(&m,"tip",api->native(fn_tip));
-    api->object_set(&m,"compound",api->native(fn_compound));
-    api->object_set(&m,"loan_payment",api->native(fn_loan_payment));
-    api->object_set(&m,"clamp",api->native(fn_clamp));
-    api->object_set(&m,"lerp",api->native(fn_lerp));
-    api->object_set(&m,"map_range",api->native(fn_map_range));
-    api->object_set(&m,"stats",api->native(fn_stats));
-    api->object_set(&m,"sum",api->native(fn_sum));
-    api->object_set(&m,"quadratic",api->native(fn_quadratic));
-    api->object_set(&m,"convert",api->native(fn_convert));
-    api->object_set(&m,"mean",api->native(fn_mean));
-    api->object_set(&m,"variance",api->native(fn_variance));
-    api->object_set(&m,"dot",api->native(fn_dot));
-    api->object_set(&m,"vector_add",api->native(fn_vector_add));
-    api->object_set(&m,"vector_sub",api->native(fn_vector_sub));
-    api->object_set(&m,"vector_scale",api->native(fn_vector_scale));
-    api->object_set(&m,"norm",api->native(fn_norm));
-    api->object_set(&m,"matrix_add",api->native(fn_matrix_add));
-    api->object_set(&m,"matrix_sub",api->native(fn_matrix_sub));
-    api->object_set(&m,"matrix_determinant",api->native(fn_matrix_determinant));
-    api->object_set(&m,"matrix_inverse",api->native(fn_matrix_inverse));
-    api->object_set(&m,"matrix_vector",api->native(fn_matrix_vector));
-    api->object_set(&m,"is_close",api->native(fn_is_close));
-    api->object_set(&m,"is_null",api->native(fn_is_null));
-    api->object_set(&m,"benchmark_stats",api->native(fn_benchmark_stats));
-    api->object_set(&m,"transpose",api->native(fn_transpose));
-    api->object_set(&m,"matmul",api->native(fn_matmul));
-    api->object_set(&m,"zeros",api->native(fn_zeros));
-    api->object_set(&m,"identity",api->native(fn_identity));
-    api->object_set(&m,"solve",api->native(fn_solve));
-    api->object_set(&m,"integrate",api->native(fn_integrate));
-    api->object_set(&m,"differentiate",api->native(fn_differentiate));
-    api->object_set(&m,"linspace",api->native(fn_linspace));
-    api->object_set(&m,"random_seed",api->native(fn_random_seed));
-    api->object_set(&m,"random",api->native(fn_random));
-    api->object_set(&m,"random_array",api->native(fn_random_array));
-    api->object_set(&m,"shape",api->native(fn_shape));
-    api->object_set(&m,"flatten",api->native(fn_flatten));
-    api->object_set(&m,"reshape",api->native(fn_reshape));
-    api->object_set(&m,"full",api->native(fn_full));
-    api->object_set(&m,"ones",api->native(fn_ones));
-    api->object_set(&m,"arange",api->native(fn_arange));
-    api->object_set(&m,"abs",api->native(fn_abs));
-    api->object_set(&m,"sqrt",api->native(fn_sqrt));
-    api->object_set(&m,"exp",api->native(fn_exp));
-    api->object_set(&m,"log",api->native(fn_log));
-    api->object_set(&m,"log10",api->native(fn_log10));
-    api->object_set(&m,"sin",api->native(fn_sin));
-    api->object_set(&m,"cos",api->native(fn_cos));
-    api->object_set(&m,"tan",api->native(fn_tan));
-    api->object_set(&m,"floor",api->native(fn_floor));
-    api->object_set(&m,"ceil",api->native(fn_ceil));
-    api->object_set(&m,"round",api->native(fn_round));
-    api->object_set(&m,"negative",api->native(fn_negative));
-    api->object_set(&m,"add",api->native(fn_add));
-    api->object_set(&m,"subtract",api->native(fn_subtract));
-    api->object_set(&m,"multiply",api->native(fn_multiply));
-    api->object_set(&m,"divide",api->native(fn_divide));
-    api->object_set(&m,"power",api->native(fn_power));
-    api->object_set(&m,"maximum",api->native(fn_maximum));
-    api->object_set(&m,"minimum",api->native(fn_minimum));
-    api->object_set(&m,"cumsum",api->native(fn_cumsum));
-    api->object_set(&m,"product",api->native(fn_product));
-    api->object_set(&m,"std",api->native(fn_std));
-    api->object_set(&m,"sort",api->native(fn_sort));
-    api->object_set(&m,"clip",api->native(fn_clip));
-    api->object_set(&m,"matrix_trace",api->native(fn_matrix_trace));
-    api->object_set(&m,"matrix_scale",api->native(fn_matrix_scale));
-    api->object_set(&m,"diag",api->native(fn_diag));
-    api->object_set(&m,"eye",api->native(fn_eye));
-    api->object_set(&m,"array_max",api->native(fn_array_max));
-    api->object_set(&m,"array_min",api->native(fn_array_min));
-    api->object_set(&m,"argmax",api->native(fn_argmax));
-    api->object_set(&m,"argmin",api->native(fn_argmin));
-    api->object_set(&m,"matrix_multiply",api->native(fn_matmul));
-    api->object_set(&m,"prod",api->native(fn_product));
-    api->object_set(&m,"var",api->native(fn_variance));
+    compute_add_native(&m, "info", fn_info);
+    compute_add_native(&m, "collect_cycles", fn_collect_cycles);
+    compute_add_native(&m, "memory_stats", fn_memory_stats);
+    compute_object_set(&m, "version", api->string("1.0.4"));
+    compute_add_native(&m, "percent", fn_percent);
+    compute_add_native(&m, "percent_change", fn_percent_change);
+    compute_add_native(&m, "discount", fn_discount);
+    compute_add_native(&m, "tax", fn_tax);
+    compute_add_native(&m, "tip", fn_tip);
+    compute_add_native(&m, "compound", fn_compound);
+    compute_add_native(&m, "loan_payment", fn_loan_payment);
+    compute_add_native(&m, "clamp", fn_clamp);
+    compute_add_native(&m, "lerp", fn_lerp);
+    compute_add_native(&m, "map_range", fn_map_range);
+    compute_add_native(&m, "stats", fn_stats);
+    compute_add_native(&m, "sum", fn_sum);
+    compute_add_native(&m, "quadratic", fn_quadratic);
+    compute_add_native(&m, "convert", fn_convert);
+    compute_add_native(&m, "mean", fn_mean);
+    compute_add_native(&m, "variance", fn_variance);
+    compute_add_native(&m, "dot", fn_dot);
+    compute_add_native(&m, "vector_add", fn_vector_add);
+    compute_add_native(&m, "vector_sub", fn_vector_sub);
+    compute_add_native(&m, "vector_scale", fn_vector_scale);
+    compute_add_native(&m, "norm", fn_norm);
+    compute_add_native(&m, "matrix_add", fn_matrix_add);
+    compute_add_native(&m, "matrix_sub", fn_matrix_sub);
+    compute_add_native(&m, "matrix_determinant", fn_matrix_determinant);
+    compute_add_native(&m, "matrix_inverse", fn_matrix_inverse);
+    compute_add_native(&m, "matrix_vector", fn_matrix_vector);
+    compute_add_native(&m, "is_close", fn_is_close);
+    compute_add_native(&m, "is_null", fn_is_null);
+    compute_add_native(&m, "benchmark_stats", fn_benchmark_stats);
+    compute_add_native(&m, "transpose", fn_transpose);
+    compute_add_native(&m, "matmul", fn_matmul);
+    compute_add_native(&m, "zeros", fn_zeros);
+    compute_add_native(&m, "identity", fn_identity);
+    compute_add_native(&m, "solve", fn_solve);
+    compute_add_native(&m, "integrate", fn_integrate);
+    compute_add_native(&m, "differentiate", fn_differentiate);
+    compute_add_native(&m, "linspace", fn_linspace);
+    compute_add_native(&m, "random_seed", fn_random_seed);
+    compute_add_native(&m, "random", fn_random);
+    compute_add_native(&m, "random_array", fn_random_array);
+    compute_add_native(&m, "shape", fn_shape);
+    compute_add_native(&m, "flatten", fn_flatten);
+    compute_add_native(&m, "reshape", fn_reshape);
+    compute_add_native(&m, "full", fn_full);
+    compute_add_native(&m, "ones", fn_ones);
+    compute_add_native(&m, "arange", fn_arange);
+    compute_add_native(&m, "abs", fn_abs);
+    compute_add_native(&m, "sqrt", fn_sqrt);
+    compute_add_native(&m, "exp", fn_exp);
+    compute_add_native(&m, "log", fn_log);
+    compute_add_native(&m, "log10", fn_log10);
+    compute_add_native(&m, "sin", fn_sin);
+    compute_add_native(&m, "cos", fn_cos);
+    compute_add_native(&m, "tan", fn_tan);
+    compute_add_native(&m, "floor", fn_floor);
+    compute_add_native(&m, "ceil", fn_ceil);
+    compute_add_native(&m, "round", fn_round);
+    compute_add_native(&m, "negative", fn_negative);
+    compute_add_native(&m, "add", fn_add);
+    compute_add_native(&m, "subtract", fn_subtract);
+    compute_add_native(&m, "multiply", fn_multiply);
+    compute_add_native(&m, "divide", fn_divide);
+    compute_add_native(&m, "power", fn_power);
+    compute_add_native(&m, "maximum", fn_maximum);
+    compute_add_native(&m, "minimum", fn_minimum);
+    compute_add_native(&m, "cumsum", fn_cumsum);
+    compute_add_native(&m, "product", fn_product);
+    compute_add_native(&m, "std", fn_std);
+    compute_add_native(&m, "sort", fn_sort);
+    compute_add_native(&m, "clip", fn_clip);
+    compute_add_native(&m, "matrix_trace", fn_matrix_trace);
+    compute_add_native(&m, "matrix_scale", fn_matrix_scale);
+    compute_add_native(&m, "diag", fn_diag);
+    compute_add_native(&m, "eye", fn_eye);
+    compute_add_native(&m, "array_max", fn_array_max);
+    compute_add_native(&m, "array_min", fn_array_min);
+    compute_add_native(&m, "argmax", fn_argmax);
+    compute_add_native(&m, "argmin", fn_argmin);
+    compute_add_native(&m, "matrix_multiply", fn_matmul);
+    compute_add_native(&m, "prod", fn_product);
+    compute_add_native(&m, "var", fn_variance);
+    compute_add_native(&m, "median", fn_median);
+    compute_add_native(&m, "quantile", fn_quantile);
+    compute_add_native(&m, "sample_variance", fn_sample_variance);
+    compute_add_native(&m, "covariance", fn_covariance);
+    compute_add_native(&m, "correlation", fn_correlation);
+    compute_add_native(&m, "normalize", fn_normalize);
+    compute_add_native(&m, "zscore", fn_zscore);
+    compute_add_native(&m, "softmax", fn_softmax);
+    compute_add_native(&m, "entropy", fn_entropy);
+    compute_add_native(&m, "moving_average", fn_moving_average);
+    compute_add_native(&m, "convolve", fn_convolve);
+    compute_add_native(&m, "histogram", fn_histogram);
+    compute_add_native(&m, "poly_eval", fn_poly_eval);
+    compute_add_native(&m, "poly_derivative", fn_poly_derivative);
+    compute_add_native(&m, "root_bisect", fn_root_bisect);
+    compute_add_native(&m, "simpson", fn_simpson);
+    compute_add_native(&m, "cross", fn_cross);
+    compute_add_native(&m, "distance", fn_distance);
+    compute_add_native(&m, "sigmoid", fn_sigmoid);
     return m;
 }

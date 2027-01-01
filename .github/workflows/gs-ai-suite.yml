@@ -1,0 +1,48 @@
+name: Build gs_brain native AI module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libcurl4-openssl-dev zip
+      - name: Compile unified AI shared library
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -Wno-unused-parameter -fPIC -shared -I. $(pkg-config --cflags libcurl) -o dist/gs_brain.so ai-modules/gs_brain.c $(pkg-config --libs libcurl) -lm
+      - name: Validate entry point and subsystem APIs
+        run: |
+          set -euo pipefail
+          nm -D dist/gs_brain.so | grep -q greenServeFE_module_init
+          grep -Fq '"array"' ai-modules/gs_brain.c
+          grep -Fq '"neural"' ai-modules/gs_brain.c
+          grep -Fq '"optimizer"' ai-modules/gs_brain.c
+          grep -Fq '"dataset"' ai-modules/gs_brain.c
+          grep -Fq '"learn"' ai-modules/gs_brain.c
+          grep -Fq '"autograd"' ai-modules/gs_brain.c
+          grep -Fq '"checkpoint"' ai-modules/gs_brain.c
+          grep -Fq '"cortex"' ai-modules/gs_brain.c
+          grep -Fq '"train_mlp"' ai-modules/gs_brain.c
+          grep -Fq '"backward"' ai-modules/gs_brain.c
+          grep -Fq '"save"' ai-modules/gs_brain.c
+          grep -Fq '"load"' ai-modules/gs_brain.c
+      - name: Package artifact and checksums
+        run: |
+          set -euo pipefail
+          cp module.h value.h ai-modules/gs_brain.c dist/
+          (cd dist && zip -j gs-brain-linux-x86_64.zip gs_brain.so gs_brain.c module.h value.h && sha256sum gs_brain.so gs-brain-linux-x86_64.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gs-brain-linux-x86_64.zip
+          path: dist/*

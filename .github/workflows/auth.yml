@@ -1,0 +1,47 @@
+name: Build and test greenServeFE auth module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'auth.c'
+      - '.github/workflows/auth.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev pkg-config zip
+
+      - name: Build runtime and auth module
+        run: |
+          set -euo pipefail
+          make clean all
+          mkdir -p modules dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+            -fPIC -shared -I. -o modules/auth.so auth.c -lcrypto
+          nm -D modules/auth.so | grep -q ' greenServeFE_module_init$'
+          ldd modules/auth.so
+
+      
+      - name: Package auth module
+        run: |
+          set -euo pipefail
+          cp auth.c dist/
+          cp modules/auth.so dist/
+          cp module.h value.h dist/
+          (cd dist && zip -q auth-linux-x86_64.zip auth.so auth.c module.h value.h)
+          sha256sum dist/auth.so > dist/auth.so.sha256
+          sha256sum dist/auth-linux-x86_64.zip > dist/auth-linux-x86_64.zip.sha256
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: auth-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

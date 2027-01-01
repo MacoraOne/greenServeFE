@@ -1,0 +1,63 @@
+name: Build cache module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'cache.c'
+      - '.github/workflows/cache.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and verify native module ABI
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -fPIC -shared -I. -o dist/cache.so cache.c
+          nm -D dist/cache.so | grep -q greenServeFE_module_init
+          cp cache.c module.h value.h dist/
+          (cd dist && zip -j cache-linux-x86_64.zip cache.so cache.c module.h value.h && sha256sum cache.so cache-linux-x86_64.zip > SHA256SUMS)
+
+      - name: Run native module smoke tests
+        run: |
+          set -euo pipefail
+          mkdir -p modules
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o modules/cache.so cache.c
+          make clean all
+          cat > cache-test.gsve <<'EOF'
+          import cache;
+
+          cache.clear();
+          cache.set("language", "greenServeFE");
+          cache.set("number", 42);
+          cache.set("temporary", "expires", 1);
+
+          print(cache.get("language"));
+          print(cache.get("number"));
+          print(cache.has("language"));
+          print(cache.delete("number"));
+          print(cache.has("number"));
+
+          cache.configure(2);
+          cache.set("first", 1);
+          cache.set("second", 2);
+          cache.set("third", 3);
+          print(cache.stats().size);
+          print(cache.stats().max_entries);
+          EOF
+          GREENSERVE_MODULE_PATH="$PWD/modules" ./greenServeFE cache-test.gsve > cache-output.txt
+          grep -Fx "greenServeFE" cache-output.txt
+          grep -Fx "42" cache-output.txt
+          grep -Fx "true" cache-output.txt
+          grep -Fx "false" cache-output.txt
+          grep -Fx "2" cache-output.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

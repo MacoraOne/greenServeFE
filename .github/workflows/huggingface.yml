@@ -1,0 +1,74 @@
+name: Build Hugging Face GSVE package
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package and publish huggingface GSVE package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zip unzip jq
+
+      - name: Validate package manifest and entry point
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s huggingface/package.json
+          test -s huggingface/huggingface.gsve
+          jq -e '.name == "huggingface" and .version == "1.0.1" and .main == "huggingface.gsve" and .nativeDependencies.server == "1.0.8" and .nativeDependencies.gs_json == "1.0.0" and .nativeDependencies.filesystem == "1.0.2" and .nativeDependencies.system == "1.0.0"' huggingface/package.json
+          grep -Fq 'import server;' huggingface/huggingface.gsve
+          grep -Fq 'import filesystem;' huggingface/huggingface.gsve
+          grep -Fq 'import system;' huggingface/huggingface.gsve
+          grep -Fq 'import gs_json;' huggingface/huggingface.gsve
+          grep -Fq 'define version = "1.0.1";' huggingface/huggingface.gsve
+          grep -Fq 'func repo_read_jsonl(' huggingface/huggingface.gsve
+          grep -Fq 'func dataset_read_jsonl(' huggingface/huggingface.gsve
+          grep -Fq 'func jsonl_field_names(' huggingface/huggingface.gsve
+          grep -Fq 'func space_read_text(' huggingface/huggingface.gsve
+          grep -Fq 'func space_upload_file(' huggingface/huggingface.gsve
+          grep -Fq 'func space_delete_file(' huggingface/huggingface.gsve
+
+      - name: Build MacoraOne-compatible ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd huggingface && zip -q -9 ../dist/huggingface-gsve-linux-x86_64.zip package.json huggingface.gsve)
+          unzip -t dist/huggingface-gsve-linux-x86_64.zip
+          unzip -Z1 dist/huggingface-gsve-linux-x86_64.zip | sort > dist/archive-files.txt
+          printf '%s\n' package.json huggingface.gsve | sort > dist/expected-files.txt
+          diff -u dist/expected-files.txt dist/archive-files.txt
+          sha256sum dist/huggingface-gsve-linux-x86_64.zip > dist/huggingface-gsve-linux-x86_64.zip.sha256
+          cat dist/huggingface-gsve-linux-x86_64.zip.sha256
+
+      - name: Publish GSVE package release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: huggingface-v1.0.1
+          name: Hugging Face GSVE package v1.0.1
+          target_commitish: "${{ github.sha }}"
+          body: |
+            Hugging Face Hub client package for greenServeFE v1.0.1.
+
+            Includes raw file reads, JSON parsing, schema-preserving JSONL parsing, and model/dataset/Space file helpers.
+
+            Install with: one install huggingface
+            Import with: import huggingface;
+
+            The archive contains package.json and huggingface.gsve at its root.
+          draft: false
+          prerelease: false
+          files: |
+            dist/huggingface-gsve-linux-x86_64.zip
+            dist/huggingface-gsve-linux-x86_64.zip.sha256

@@ -15,6 +15,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <ctype.h>
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_VM_RUNTIME
+#include "memory_tracker.h"
 typedef struct {
     GSCode * code;
     size_t ip, base;
@@ -411,7 +413,9 @@ static int native_module_load(GSVM * v, Frame * f, const char * name, GSValue * 
           memory_register_root, memory_unregister_root,
           gs_copy, gs_retain, gs_release,
           gs_collect_cycles, gs_memory_tracked_count,
-          gs_memory_allocate, gs_memory_reallocate, gs_memory_deallocate }
+          gs_memory_allocate, gs_memory_reallocate, gs_memory_deallocate,
+          gs_memory_get_stats, gs_memory_get_gc_stats,
+          gs_memory_allocate_category, gs_memory_callocate_category, gs_memory_reallocate_category }
     };
     GSValue module = init(& native_api);
     if(module.type != V_OBJECT) {
@@ -1126,7 +1130,7 @@ static int vm_execute(GSVM * v, size_t stop_fp, GSValue * result) {
             return 1;
         }
         GSInstr in = f->code->code[f->ip++];
-        if ((++v->gc_instruction_ticks & 4095u) == 0 && gs_memory_tracked_count() >= 128)
+        if ((++v->gc_instruction_ticks & 1023u) == 0 && gs_memory_should_collect())
             (void)gs_collect_cycles();
         gsprof_record_instruction(f->code, (GSOp) in.op, in.line, v->sp, v->fp);
         if(in.op == OP_CALL) gsprof_record_call();

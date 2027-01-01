@@ -9,6 +9,23 @@
 #define GSFE_MODULE_ABI_VERSION 1u
 #define GSFE_MODULE_INIT_SYMBOL "greenServeFE_module_init"
 
+/*
+ * Native ownership contract:
+ * - A GSNativeFn's args array and each argument value are borrowed for the
+ *   duration of the call. Do not release them. Use api->copy/retain if a
+ *   value must outlive the call.
+ * - A native callback returns one owned GSValue; ownership transfers to the
+ *   VM. Return gs_null()/api->null() when there is no result.
+ * - Constructors, copy(), array_get(), and object_get() return owned values.
+ *   release() consumes one owned reference. retain() creates one additional
+ *   owned reference. array_push/set and object_set retain their input values.
+ * - cstring() and object_key() return borrowed pointers. Do not keep them
+ *   after the source value is released or mutated.
+ * - Root registration borrows the address of a GSValue, not the value itself;
+ *   keep that address stable until unregister_root() and keep the value's
+ *   ordinary ownership reference alive.
+ */
+
 typedef struct GSNativeAPI {
     uint32_t abi_version;
     GSValue (*null)(void);

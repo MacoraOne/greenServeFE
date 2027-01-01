@@ -1,0 +1,190 @@
+name: Build greenServeFE WebAssembly
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.64
+
+      - name: Prepare WebAssembly-only source copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p wasm-src dist
+          cp ./*.c ./*.h wasm-src/
+          cat > tests/wasm-import-test.gsve <<'GSVE'
+          import unavailable;
+          GSVE
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path('wasm-src/vm.c')
+          source = path.read_text()
+
+          # Find only the module_load() implementation. Do not replace everything
+          # up to install(), because native helper functions are defined in between.
+          start = source.find('static int module_load(')
+          if start < 0:
+              raise SystemExit('Could not locate module_load(); refusing to build an import-enabled WASM binary')
+
+          opening = source.find('{', start)
+          if opening < 0:
+              raise SystemExit('Could not locate the module_load() function body')
+
+          depth = 0
+          end = None
+          in_string = None
+          escaped = False
+          in_line_comment = False
+          in_block_comment = False
+          i = opening
+
+          while i < len(source):
+              char = source[i]
+              next_char = source[i + 1] if i + 1 < len(source) else ''
+
+              if in_line_comment:
+                  if char == '\n':
+                      in_line_comment = False
+              elif in_block_comment:
+                  if char == '*' and next_char == '/':
+                      in_block_comment = False
+                      i += 1
+              elif in_string:
+                  if escaped:
+                      escaped = False
+                  elif char == '\\':
+                      escaped = True
+                  elif char == in_string:
+                      in_string = None
+              elif char == '/' and next_char == '/':
+                  in_line_comment = True
+                  i += 1
+              elif char == '/' and next_char == '*':
+                  in_block_comment = True
+                  i += 1
+              elif char in ('"', "'"):
+                  in_string = char
+              elif char == '{':
+                  depth += 1
+              elif char == '}':
+                  depth -= 1
+                  if depth == 0:
+                      end = i + 1
+                      break
+              i += 1
+
+          if end is None:
+              raise SystemExit('Could not find the end of module_load(); refusing to modify the WASM source copy')
+
+          replacement = '''static int module_load(GSVM *v, Frame *f, const char *name, GSValue *out) {
+              (void)out;
+              module_error(v, f, name, "module imports are disabled in the WebAssembly build");
+              return 0;
+          }'''
+
+          updated = source[:start] + replacement + source[end:]
+
+          # Keep all native language helpers intact and verify their definitions.
+          required = (
+              'native_class',
+              'native_new',
+              'native_instanceof',
+              'native_clone',
+              'native_has',
+              'native_merge',
+          )
+          for name in required:
+              if f'static GSValue {name}(' not in updated:
+                  raise SystemExit(f'Required native helper was lost: {name}')
+
+          # Dynamic loading is unavailable in this target. Remove every dlclose()
+          # call, including the spaced form used by the VM cleanup code.
+          updated = re.sub(
+              r'\bdlclose\s*\([^;]*\)\s*;',
+              '/* Dynamic modules are disabled in this WebAssembly build. */',
+              updated,
+          )
+          updated = updated.replace(
+              '#include <dlfcn.h>',
+              '/* Dynamic loading is intentionally unavailable in this WebAssembly build. */',
+          )
+
+          if re.search(r'\bdlclose\s*\(', updated):
+              raise SystemExit('A dlclose() call remains in the WebAssembly source copy')
+
+          path.write_text(updated)
+          PY
+
+      - name: Compile browser-compatible WebAssembly module
+        shell: bash
+        run: |
+          set -euo pipefail
+          emcc wasm-src/main.c wasm-src/profiler.c wasm-src/lexer.c wasm-src/parser.c wasm-src/value.c wasm-src/bytecode.c wasm-src/compiler.c wasm-src/vm.c -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Iwasm-src -lm -sWASM=1 -sENVIRONMENT=web,worker,node -sMODULARIZE=1 -sEXPORT_NAME=createGreenServeFE -sEXPORTED_RUNTIME_METHODS=callMain,FS -sFORCE_FILESYSTEM=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 --embed-file tests@/tests --embed-file docs/examples@/docs/examples -o dist/greenServeFE-wasm.js
+          test -s dist/greenServeFE-wasm.js
+          test -s dist/greenServeFE-wasm.wasm
+          cat > dist/wasm-run.cjs <<'JS'
+          const createGreenServeFE = require('./greenServeFE-wasm.js');
+          (async () => {
+            const module = await createGreenServeFE({ noInitialRun: true });
+            if (typeof module.callMain !== 'function') {
+              throw new Error('Emscripten did not export callMain');
+            }
+            if (!module.FS || typeof module.FS.writeFile !== 'function') {
+              throw new Error('Emscripten did not export FS.writeFile');
+            }
+            module.callMain(process.argv.slice(2));
+          })().catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          JS
+
+      - name: Test WebAssembly runtime and import restriction
+        shell: bash
+        run: |
+          set -euo pipefail
+          node dist/wasm-run.cjs --version
+          smoke="$(node dist/wasm-run.cjs tests/vm-smoke.gsve)"
+          printf '%s\\n' "$smoke"
+          grep -Fq 'vm ok' <<<"$smoke"
+          set +e
+          import_output="$(node dist/wasm-run.cjs tests/wasm-import-test.gsve 2>&1)"
+          import_status=$?
+          set -e
+          printf '%s\\n' "$import_output"
+          test "$import_status" -ne 0
+          grep -Fq 'module imports are disabled in the WebAssembly build' <<<"$import_output"
+
+      - name: Publish WebAssembly files to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: greenServeFE-wasm-${{ github.run_number }}-${{ github.run_attempt }}
+          name: greenServeFE WebAssembly ${{ github.run_number }}.${{ github.run_attempt }}
+          body: |
+            Browser-compatible, modularized WebAssembly build of greenServeFE.
+            Supports browsers, web workers, and Node.js.
+
+            The Emscripten filesystem is exported as FS for browser-side source-file execution.
+            Imports and dynamic modules are disabled in this WebAssembly target.
+            Load greenServeFE-wasm.js and greenServeFE-wasm.wasm from the same directory.
+          files: |
+            dist/greenServeFE-wasm.js
+            dist/greenServeFE-wasm.wasm
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: false

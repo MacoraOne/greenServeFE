@@ -1,0 +1,12 @@
+{
+  "name": "huggingface",
+  "version": "1.0.1",
+  "description": "Hugging Face Hub authentication, repository, dataset, model, file and inference API support for greenServeFE",
+  "main": "huggingface.gsve",
+  "nativeDependencies": {
+    "server": "1.0.8",
+    "gs_json": "1.0.0",
+    "filesystem": "1.0.2",
+    "system": "1.0.0"
+  }
+}

@@ -1,0 +1,103 @@
+name: Build server module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-server:
+    name: Compile and verify server module
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install server dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libcurl4-openssl-dev zlib1g-dev libssl-dev zip binutils
+
+      - name: Validate required source and ABI files
+        run: |
+          set -eu
+          test -s server.c
+          test -s module.h
+          test -s value.h
+          test -s memory_api.h
+          grep -q '#define GSFE_MEMORY_API_VERSION 1u' memory_api.h
+          grep -q 'GSMemoryAPI memory;' module.h
+          grep -q 'GSFE_MODULE_ABI_VERSION 1u' module.h
+
+      - name: Build server.so
+        run: |
+          set -eu
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic \
+            -Werror=implicit-function-declaration \
+            -Werror=incompatible-pointer-types \
+            -fPIC -shared -I. -o dist/server.so server.c \
+            -lcurl -lssl -lcrypto -lz
+          test -s dist/server.so
+          nm -D --defined-only dist/server.so | grep -Eq '[[:space:]]greenServeFE_module_init$'
+          ldd dist/server.so
+
+      - name: Check server 1.0.8 and memory-management integration
+        run: |
+          set -eu
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path("server.c").read_text()
+          header = Path("memory_api.h").read_text()
+
+          required = {
+              "module-owned native API table": "static GSNativeAPI api_storage;",
+              "memory API compatibility check": "GSFE_MEMORY_API_VERSION",
+              "memory API structure-size check": "api->memory.struct_size",
+              "cycle collector callback": "api->memory.collect()",
+              "periodic request collection option": 'option_number(options, "gc_interval_requests", 64)',
+              "worker-lifetime GC counter": "long requests_since_gc = 0;",
+              "collection after request handling": "handle_connection(client, ssl, tls, root, index, options, &keep_alive);",
+              "bounded worker lifetime default": 'option_number(options, "max_connections_per_worker", 10000)',
+              "server info version": 'api->string("1.0.8")',
+              "HTTP client version": 'greenServeFE/1.0.8',
+              "HTTP response version": 'greenServeFE/1.0.8',
+          }
+
+          missing = [label for label, needle in required.items() if needle not in source]
+          if missing:
+              raise SystemExit("Missing server source checks: " + ", ".join(missing))
+
+          if '#define GSFE_MEMORY_API_VERSION 1u' not in header:
+              raise SystemExit("Memory API version declaration is missing")
+
+          if "1.0.7" in source:
+              raise SystemExit("Stale server version 1.0.7 remains in server.c")
+
+          print("SERVER_1_0_8_MEMORY_SOURCE_CHECK_PASS")
+          PY
+
+      - name: Package server module
+        run: |
+          set -eu
+          cp server.c module.h value.h memory_api.h dist/
+          (cd dist && zip -q server-linux-x86_64.zip server.so server.c module.h value.h memory_api.h)
+          sha256sum dist/server.so > dist/server.so.sha256
+          sha256sum dist/server-linux-x86_64.zip > dist/server-linux-x86_64.zip.sha256
+          unzip -t dist/server-linux-x86_64.zip
+          ls -lh dist
+
+      - name: Publish server module release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: server-build-${{ github.run_number }}
+          name: greenServeFE server module build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/server-linux-x86_64.zip
+            dist/server.so
+            dist/server-linux-x86_64.zip.sha256
+            dist/server.so.sha256

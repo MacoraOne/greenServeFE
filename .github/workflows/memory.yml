@@ -1,0 +1,52 @@
+name: Build memory module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential zip
+
+      - name: Build memory module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc \
+            -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+            -fPIC -shared -I. -o dist/memory.so memory.c
+          test -s dist/memory.so
+          file dist/memory.so
+
+      - name: Package memory module
+        run: |
+          set -euo pipefail
+          cp memory.c module.h value.h memory_api.h dist/
+          zip -j dist/memory-linux-x86_64.zip \
+            dist/memory.so dist/memory.c dist/module.h dist/value.h dist/memory_api.h
+          sha256sum dist/memory.so > dist/memory.so.sha256
+          sha256sum dist/memory-linux-x86_64.zip > dist/memory-linux-x86_64.zip.sha256
+
+      - name: Publish memory module release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: memory-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: greenServeFE memory module 1.0.0 build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/memory-linux-x86_64.zip
+            dist/memory.so
+            dist/memory.so.sha256
+            dist/memory-linux-x86_64.zip.sha256

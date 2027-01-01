@@ -1,0 +1,288 @@
+name: Build Windows greenServeFE executable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example 1.0.6)
+        required: true
+        default: "1.0.6"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: C:\cygwin\bin\bash.exe -o igncr '{0}'
+
+    steps:
+      - name: Configure Git line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Cygwin compiler and native dependencies
+        uses: cygwin/cygwin-install-action@v6
+        with:
+          install-dir: 'C:\cygwin'
+          platform: x86_64
+          packages: |
+            gcc-core
+            make
+            python3
+            pkg-config
+            libcurl-devel
+            libssl-devel
+            libsqlite3-devel
+            zlib-devel
+            zip
+
+      - name: Prepare a build-only source copy
+        run: |
+          set -euo pipefail
+
+          mkdir -p build/windows dist/runtime build/modules
+
+          cp main.c profiler.c profiler.h lexer.c lexer.h parser.c parser.h \
+             value.c value.h bytecode.c bytecode.h compiler.c compiler.h \
+             vm.c vm.h module.h build/windows/
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          vm = Path("build/windows/vm.c")
+          source = vm.read_text(encoding="utf-8")
+
+          constructor = "GSVM * vm_new(void) {"
+          if constructor not in source:
+              raise SystemExit("Could not find vm_new() in the build copy of vm.c")
+
+          source = source.replace(
+              constructor,
+              "static void install_builtin_modules(GSVM *v);\n\n" + constructor,
+              1,
+          )
+
+          install = "    install(v->globals);\n"
+          if source.count(install) != 1:
+              raise SystemExit("Could not find the expected VM global-install point")
+
+          source = source.replace(
+              install,
+              install + "    install_builtin_modules(v);\n",
+              1,
+          )
+
+          modules = [
+              ("construct", "construct"),
+              ("server", "server"),
+              ("gs_base64", "gs_base64"),
+              ("gs_chemistry", "gs_chemistry"),
+              ("gs_compat", "gs_compat"),
+              ("gs_compute", "gs_compute"),
+              ("gs_crypto", "gs_crypto"),
+              ("gs_csv", "gs_csv"),
+              ("gs_db", "gs_db"),
+              ("gs_env", "gs_env"),
+              ("gs_file", "gs_file"),
+              ("gs_form", "gs_form"),
+              ("gs_hash", "gs_hash"),
+              ("gs_http", "gs_http"),
+              ("gs_json", "gs_json"),
+              ("gs_log", "gs_log"),
+              ("gs_math", "gs_math"),
+              ("gs_object", "gs_object"),
+              ("gs_path", "gs_path"),
+              ("gs_physics", "gs_physics"),
+              ("gs_plot", "gs_plot"),
+              ("gs_random", "gs_random"),
+              ("gs_regex", "gs_regex"),
+              ("gs_signal", "gs_signal"),
+              ("gs_statistics", "gs_statistics"),
+              ("gs_string", "gs_string"),
+              ("gs_test", "gs_test"),
+              ("gs_time", "gs_time"),
+              ("gs_url", "gs_url"),
+              ("gs_uuid", "gs_uuid"),
+              ("gs_validate", "gs_validate"),
+              ("gs_xml", "gs_xml"),
+              ("gs_yaml", "gs_yaml"),
+              ("gsnum", "gsnum"),
+              ("table", "table"),
+              ("gs_brain", "gs_brain"),
+          ]
+
+          declarations = []
+          registrations = []
+          for module_name, symbol in modules:
+              declarations.append(
+                  f"extern GSValue gsfe_builtin_{symbol}_init(const GSNativeAPI *);"
+              )
+              registrations.append(
+                  f'    GSValue m_{symbol} = gsfe_builtin_{symbol}_init(&api);\n'
+                  f'    if (m_{symbol}.type != V_OBJECT) {{ '
+                  f'fprintf(stderr, "Built-in module initializer failed: {module_name}\\n"); '
+                  f'exit(2); }}\n'
+                  f'    env_define(v->globals, "{module_name}", m_{symbol});\n'
+                  f'    gs_release(m_{symbol});'
+              )
+
+          helper = (
+              "\n\n/* Build-time embedded native modules; generated in the workflow only. */\n"
+              + "\n".join(declarations)
+              + "\n\nstatic void install_builtin_modules(GSVM *v) {\n"
+              + "    GSNativeAPI api = {\n"
+              + "        GSFE_MODULE_ABI_VERSION, gs_null, gs_number, gs_bool, gs_string, "
+                "gs_object, gs_array, gs_native, gs_copy, gs_retain, gs_release, "
+                "gs_array_push, gs_array_count, gs_array_get, gs_array_set, "
+                "gs_object_count, gs_object_key, gs_object_set, gs_object_get, "
+                "gs_cstring, gs_truthy, gs_number_value, gs_print, v, vm_call\n"
+              + "    };\n"
+              + "\n".join(registrations)
+              + "\n}\n"
+          )
+
+          source += helper
+          vm.write_text(source, encoding="utf-8", newline="\n")
+          PY
+
+      - name: Compile the language core
+        run: |
+          set -euo pipefail
+          cd build/windows
+
+          CFLAGS="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -std=c11 -O2 -Wall -Wextra -Wpedantic"
+          gcc $CFLAGS -c main.c profiler.c lexer.c parser.c value.c bytecode.c compiler.c vm.c
+
+      - name: Compile every native module into the executable
+        run: |
+          set -euo pipefail
+
+          CFLAGS="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -DSO_REUSEPORT=SO_REUSEADDR -std=c11 -O2 -Wall -Wextra -Wpedantic -Wno-unused-parameter -Ibuild/windows"
+          MODULES=(
+            "construct:construct.c"
+            "server:server.c"
+            "gs_base64:gs_base64.c"
+            "gs_chemistry:gs_chemistry.c"
+            "gs_compat:gs_compat.c"
+            "gs_compute:gs_compute.c"
+            "gs_crypto:gs_crypto.c"
+            "gs_csv:gs_csv.c"
+            "gs_db:gs_db.c"
+            "gs_env:gs_env.c"
+            "gs_file:gs_file.c"
+            "gs_form:gs_form.c"
+            "gs_hash:gs_hash.c"
+            "gs_http:gs_http.c"
+            "gs_json:gs_json.c"
+            "gs_log:gs_log.c"
+            "gs_math:gs_math.c"
+            "gs_object:gs_object.c"
+            "gs_path:gs_path.c"
+            "gs_physics:gs_physics.c"
+            "gs_plot:gs_plot.c"
+            "gs_random:gs_random.c"
+            "gs_regex:gs_regex.c"
+            "gs_signal:gs_signal.c"
+            "gs_statistics:gs_statistics.c"
+            "gs_string:gs_string.c"
+            "gs_test:gs_test.c"
+            "gs_time:gs_time.c"
+            "gs_url:gs_url.c"
+            "gs_uuid:gs_uuid.c"
+            "gs_validate:gs_validate.c"
+            "gs_xml:gs_xml.c"
+            "gs_yaml:gs_yaml.c"
+            "gsnum:gsnum.c"
+            "table:table.c"
+            "gs_brain:ai-modules/gs_brain.c"
+          )
+
+          for entry in "${MODULES[@]}"; do
+            name="${entry%%:*}"
+            file="${entry#*:}"
+            test -f "$file"
+            echo "Compiling embedded module: $name ($file)"
+            gcc $CFLAGS "-DgreenServeFE_module_init=gsfe_builtin_${name}_init" \
+              -c "$file" -o "build/modules/${name}.o"
+          done
+
+      - name: Link the standalone language and embedded modules
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist/greenServeFE-windows-x86_64
+          gcc -O2 -o dist/greenServeFE-windows-x86_64/greenServeFE.exe \
+            build/windows/main.o \
+            build/windows/profiler.o \
+            build/windows/lexer.o \
+            build/windows/parser.o \
+            build/windows/value.o \
+            build/windows/bytecode.o \
+            build/windows/compiler.o \
+            build/windows/vm.o \
+            build/modules/*.o \
+            -lm -ldl -lcurl -lssl -lcrypto -lsqlite3 -lz
+
+          test -s dist/greenServeFE-windows-x86_64/greenServeFE.exe
+          dist/greenServeFE-windows-x86_64/greenServeFE.exe --version
+
+      - name: Verify built-in module access without import statements
+        run: |
+          set -euo pipefail
+
+          cat > build/windows/windows-module-smoke.gsve <<'GSVE'
+          print(gs_math.sqrt(81));
+          print(gs_compute.mean([2, 4, 6]));
+          print(gs_string.upper("greenServeFE"));
+          print(gs_json.stringify({language: "greenServeFE"}));
+          print(type(gs_brain));
+          print("WINDOWS_EMBEDDED_MODULES_PASS");
+          GSVE
+
+          output="$(dist/greenServeFE-windows-x86_64/greenServeFE.exe build/windows/windows-module-smoke.gsve)"
+          printf '%s\n' "$output"
+          grep -Fq "9" <<<"$output"
+          grep -Fq "4" <<<"$output"
+          grep -Fq "GREENSERVEFE" <<<"$output"
+          grep -Fq "WINDOWS_EMBEDDED_MODULES_PASS" <<<"$output"
+
+      - name: Bundle required Windows runtime DLLs
+        run: |
+          set -euo pipefail
+
+          exe="dist/greenServeFE-windows-x86_64/greenServeFE.exe"
+          ldd "$exe" | awk '/=>/ && $3 ~ /^\// {print $3} /^[[:space:]]*\// {print $1}' | \
+            while IFS= read -r dll; do
+              if [ -f "$dll" ]; then
+                cp -n "$dll" dist/greenServeFE-windows-x86_64/
+              fi
+            done
+
+          test -f dist/greenServeFE-windows-x86_64/cygwin1.dll
+          cp README.md dist/greenServeFE-windows-x86_64/README.md
+
+          (
+            cd dist
+            zip -r greenServeFE-windows-x86_64.zip greenServeFE-windows-x86_64
+            sha256sum greenServeFE-windows-x86_64.zip > greenServeFE-windows-x86_64.zip.sha256
+            sha256sum greenServeFE-windows-x86_64/greenServeFE.exe > greenServeFE-windows-x86_64.exe.sha256
+          )
+
+      - name: Publish Windows executable to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-v${{ inputs.version }}-build-${{ github.run_number }}
+          name: greenServeFE Windows ${{ inputs.version }} build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/greenServeFE-windows-x86_64.zip
+            dist/greenServeFE-windows-x86_64.zip.sha256
+            dist/greenServeFE-windows-x86_64.exe.sha256

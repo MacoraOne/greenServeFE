@@ -1,0 +1,48 @@
+name: Build construct module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zip
+
+      - name: Build construct module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic \
+            -fPIC -shared -I. -o dist/construct.so construct.c
+
+      - name: Package construct module
+        run: |
+          set -euo pipefail
+          cp construct.c module.h value.h dist/
+          cp examples/constructed-site.gsve dist/
+          (cd dist && zip -q construct-linux-x86_64.zip construct.so construct.c module.h value.h constructed-site.gsve)
+          sha256sum dist/construct.so > dist/construct.so.sha256
+          sha256sum dist/construct-linux-x86_64.zip > dist/construct-linux-x86_64.zip.sha256
+
+      - name: Publish construct module release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: construct-build-${{ github.run_number }}
+          name: greenServeFE construct module build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/construct-linux-x86_64.zip
+            dist/construct.so
+            dist/construct-linux-x86_64.zip.sha256
+            dist/construct.so.sha256

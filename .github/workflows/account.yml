@@ -1,0 +1,65 @@
+name: Package Account GSVE module
+
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - 'account/account.gsve'
+      - 'account/package.json'
+      - '.github/workflows/account.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package account GSVE source
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create and verify ZIP package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s account/account.gsve
+          test -s account/package.json
+          jq -e '.name == "account" and .version == "1.0.0" and .main == "account.gsve" and (.nativeDependencies.server == "1.0.7") and (.nativeDependencies.gs_compute == "1.0.3") and (.nativeDependencies.filesystem == "1.0.0") and (.nativeDependencies.gs_json == "1.0.0")' account/package.json
+          if grep -Eq 'gs_db|SQLite|sqlite' account/account.gsve account/package.json; then
+            echo "Unexpected database dependency found in account package."
+            exit 1
+          fi
+          mkdir -p dist
+          (cd account && zip -q -9 ../dist/account-gsve-linux-x86_64.zip package.json account.gsve)
+          unzip -t dist/account-gsve-linux-x86_64.zip
+          unzip -Z1 dist/account-gsve-linux-x86_64.zip | sort > dist/archive-files.txt
+          printf '%s\n' account.gsve package.json | sort > dist/expected-files.txt
+          diff -u dist/expected-files.txt dist/archive-files.txt
+          sha256sum dist/account-gsve-linux-x86_64.zip > dist/account-gsve-linux-x86_64.zip.sha256
+          cat dist/account-gsve-linux-x86_64.zip.sha256
+
+      - name: Publish Account GSVE package
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: account-v1.0.0
+          name: greenServeFE Account package v1.0.0
+          target_commitish: "${{ github.sha }}"
+          body: |
+            Flexible JSON-backed accounting and business-record package for greenServeFE.
+
+            Install with: one install account
+            Import with: import account;
+
+            Native dependencies: server 1.0.7, gs_compute 1.0.3, filesystem 1.0.0, gs_json 1.0.0.
+
+            Storage uses a JSON file (account.json by default), filesystem file operations, and gs_json parsing/serialization. No database module is used.
+
+            The package includes configurable collections and fields, record management, an append-only double-entry journal, reversals, balances, trial balance, financial calculation helpers, and an optional HTML management interface.
+
+            The ZIP contains package.json and account.gsve at its root.
+          draft: false
+          prerelease: false
+          files: |
+            dist/account-gsve-linux-x86_64.zip
+            dist/account-gsve-linux-x86_64.zip.sha256

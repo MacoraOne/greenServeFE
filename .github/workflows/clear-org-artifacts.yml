@@ -1,0 +1,116 @@
+name: Clear Actions Artifacts Across Repositories
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Preview artifacts first, or permanently delete them"
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - delete
+
+permissions:
+  contents: read
+
+jobs:
+  clear-artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check cleanup token
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACT_CLEANUP_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Missing repository secret ARTIFACT_CLEANUP_TOKEN. Add a personal access token with access to the repositories and Actions read/write permission."
+            exit 1
+          fi
+          gh auth status
+
+      - name: List or delete Actions artifacts across repositories
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACT_CLEANUP_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          OWNER: dominexmacedon-docs
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [[ "$MODE" == "delete" ]]; then
+            echo "::warning::DELETE mode permanently removes GitHub Actions artifacts. Releases and release assets are not touched."
+          else
+            echo "PREVIEW mode: no artifacts will be deleted."
+          fi
+
+          owner_type="$(gh api "users/$OWNER" --jq '.type' 2>/dev/null)" || {
+            echo "::error::Could not identify owner '$OWNER'. Check the token and owner name."
+            exit 1
+          }
+
+          if [[ "$owner_type" == "Organization" ]]; then
+            repos_endpoint="orgs/$OWNER/repos?per_page=100&type=all"
+            echo "Owner type: organization"
+          else
+            repos_endpoint="users/$OWNER/repos?per_page=100&type=owner"
+            echo "Owner type: personal account ($owner_type)"
+          fi
+
+          repos_file="$(mktemp)"
+          trap 'rm -f "$repos_file"' EXIT
+
+          if ! gh api --paginate "$repos_endpoint" --jq '.[].full_name' > "$repos_file"; then
+            echo "::error::Could not list repositories. Ensure the token can access the owner's repositories."
+            exit 1
+          fi
+
+          repo_count=0
+          artifact_count=0
+          deleted_count=0
+          skipped_count=0
+
+          while IFS= read -r repo; do
+            [[ -n "$repo" ]] || continue
+            repo_count=$((repo_count + 1))
+            echo
+            echo "Repository: $repo"
+
+            if ! ids="$(gh api --paginate "repos/$repo/actions/artifacts?per_page=100" --jq '.artifacts[].id' 2>&1)"; then
+              echo "::warning::Could not list artifacts in $repo: $ids"
+              skipped_count=$((skipped_count + 1))
+              continue
+            fi
+
+            if [[ -z "$ids" ]]; then
+              echo "No artifacts found."
+              continue
+            fi
+
+            while IFS= read -r artifact_id; do
+              [[ -n "$artifact_id" ]] || continue
+              artifact_count=$((artifact_count + 1))
+              if [[ "$MODE" == "delete" ]]; then
+                if gh api --silent --method DELETE "repos/$repo/actions/artifacts/$artifact_id"; then
+                  echo "Deleted artifact ID $artifact_id"
+                  deleted_count=$((deleted_count + 1))
+                else
+                  echo "::warning::Failed to delete artifact ID $artifact_id in $repo"
+                  skipped_count=$((skipped_count + 1))
+                fi
+              else
+                echo "Would delete artifact ID $artifact_id"
+              fi
+            done <<< "$ids"
+          done < "$repos_file"
+
+          echo
+          echo "Repositories checked: $repo_count"
+          echo "Artifacts found: $artifact_count"
+          echo "Artifacts deleted: $deleted_count"
+          echo "Repositories/artifacts skipped or failed: $skipped_count"
+
+          if [[ "$MODE" == "preview" ]]; then
+            echo "Preview complete. Re-run this workflow with mode=delete to delete listed artifacts."
+          fi

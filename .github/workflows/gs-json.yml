@@ -1,0 +1,33 @@
+name: Build gs_json module
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/gs_json.so gs_json.c
+          nm -D dist/gs_json.so | grep greenServeFE_module_init
+          cp gs_json.c dist/gs_json.c
+          zip -j dist/gs_json-linux-x86_64.zip dist/gs_json.so dist/gs_json.c
+          sha256sum dist/gs_json.so > dist/gs_json.so.sha256
+
+      - name: Upload build to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="gs-json-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/* \
+            --title "gs_json Linux build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automatically built from commit ${GITHUB_SHA}." \
+            --target "${GITHUB_SHA}"

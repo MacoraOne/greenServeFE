@@ -1,0 +1,73 @@
+name: Test server worker pool
+
+on:
+  push:
+    branches:
+      - server/prefork-worker-pool
+      - server/production-http-runtime
+      - main
+  pull_request:
+    paths:
+      - server.c
+      - tests/server-worker-pool.gsve
+      - tests/server-http11.gsve
+      - tests/test-server-http11.py
+      - .github/workflows/server-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  server-worker-pool:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libcurl4-openssl-dev libssl-dev zlib1g-dev curl
+
+      - name: Build VM
+        run: make clean all
+
+      - name: Build server module
+        run: |
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic \
+            -fPIC -shared -I. -o dist/server.so server.c -lcurl -lssl -lcrypto -lz
+          test -s dist/server.so
+          nm -D dist/server.so | grep ' greenServeFE_module_init$'
+
+      - name: Exercise concurrent worker connections
+        shell: bash
+        run: |
+          export GREENSERVE_MODULE_PATH="$PWD/dist"
+          ./greenServeFE tests/server-worker-pool.gsve >server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:18080/health -o /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          : > statuses.txt
+          export URL=http://127.0.0.1:18080/health
+          seq 1 6 | xargs -P6 -I{} bash -c 'curl --silent --show-error --fail --max-time 10 -o /dev/null -w "%{http_code}\n" "$URL"' >> statuses.txt
+          test "$(grep -c '^200$' statuses.txt)" -eq 6
+          wait "$server_pid"
+          trap - EXIT
+          echo "SERVER_WORKER_POOL_TEST_PASS"
+
+      - name: Exercise persistent HTTP, pipelining, chunked requests and gzip
+        shell: bash
+        run: |
+          export GREENSERVE_MODULE_PATH="$PWD/dist"
+          ./greenServeFE tests/server-http11.gsve >server-http11.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          python3 tests/test-server-http11.py
+          wait "$server_pid"
+          trap - EXIT

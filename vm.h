@@ -9,6 +9,11 @@
  *
  * The VM executes compiled bytecode represented by GSCode. The bytecode
  * definitions are provided by bytecode.h.
+ *
+ * Thread-safety contract: this runtime's value heap and cycle collector are
+ * process-global and are not synchronized. Do not execute, destroy, or call
+ * into VMs concurrently from multiple threads. Serialize all VM and value
+ * API access in the hosting process until a per-VM heap is implemented.
  */
 
 #include "bytecode.h"

@@ -1,0 +1,62 @@
+name: Build gs_compute module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Build and verify native module
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/package
+          cc -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/gs_compute.so gs_compute.c -lm
+          nm -D dist/gs_compute.so | grep -q 'greenServeFE_module_init'
+          file dist/gs_compute.so
+          ldd dist/gs_compute.so
+          cp gs_compute.c module.h value.h dist/package/
+          cp dist/gs_compute.so dist/package/
+          (
+            cd dist/package
+            sha256sum gs_compute.so > gs_compute.so.sha256
+          )
+          cp dist/package/gs_compute.so.sha256 dist/gs_compute.so.sha256
+          zip -j dist/gs_compute-linux-x86_64.zip dist/package/gs_compute.so dist/package/gs_compute.c dist/package/module.h dist/package/value.h dist/package/gs_compute.so.sha256
+          sha256sum dist/gs_compute-linux-x86_64.zip > dist/gs_compute-linux-x86_64.zip.sha256
+
+      - name: Smoke-test exported API symbol
+        shell: bash
+        run: |
+          set -euo pipefail
+          readelf -Ws dist/gs_compute.so | grep 'greenServeFE_module_init'
+          test -s dist/gs_compute.so
+          test -s dist/gs_compute-linux-x86_64.zip
+          sha256sum -c dist/gs_compute-linux-x86_64.zip.sha256
+
+      - name: Publish assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gs_compute-${{ github.run_id }}-${{ github.run_attempt }}
+          name: gs_compute native module (${{ github.run_number }}.${{ github.run_attempt }})
+          body: |
+            Automated build of the gs_compute native module for Linux x86-64.
+
+            Assets:
+            - `gs_compute.so`: shared library
+            - `gs_compute-linux-x86_64.zip`: module and source/header package
+            - `*.sha256`: SHA-256 checksums
+          draft: false
+          prerelease: false
+          files: |
+            dist/gs_compute.so
+            dist/gs_compute.so.sha256
+            dist/gs_compute-linux-x86_64.zip
+            dist/gs_compute-linux-x86_64.zip.sha256

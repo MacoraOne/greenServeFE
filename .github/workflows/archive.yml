@@ -1,0 +1,27 @@
+name: Build archive module
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'archive.c'
+      - '.github/workflows/archive.yml'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libarchive-dev zip
+      - name: Compile and verify ABI
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -std=c11 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -I. -o dist/archive.so archive.c -larchive
+          nm -D dist/archive.so | grep greenServeFE_module_init
+          cp archive.c module.h value.h dist/
+          (cd dist && zip -j archive-linux-x86_64.zip archive.so archive.c module.h value.h && sha256sum archive.so archive-linux-x86_64.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-linux-x86_64
+          path: dist/*
+          if-no-files-found: error

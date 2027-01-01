@@ -11,10 +11,13 @@
 
 #include "profiler.h"
 
+
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#define GS_MEMORY_CATEGORY GS_MEMORY_CATEGORY_PROFILER
+#include "memory_tracker.h"
 
 /* Fixed capacities keep profiler storage predictable and avoid runtime growth. */
 #define GSPROF_LINE_CAP 2048

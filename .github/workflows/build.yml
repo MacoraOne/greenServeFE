@@ -1,0 +1,210 @@
+name: Build greenServeFE documentation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install documentation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pandoc texlive-xetex zip
+
+      - name: Build greenServeFE
+        run: |
+          set -euo pipefail
+          make clean all
+          ./greenServeFE --version
+
+      - name: Run core examples
+        run: |
+          set -euo pipefail
+
+          examples=(
+            docs/examples/01-hello.gsve
+            docs/examples/02-variables.gsve
+            docs/examples/03-arithmetic.gsve
+            docs/examples/04-comparisons.gsve
+            docs/examples/05-logical.gsve
+            docs/examples/06-arrays.gsve
+            docs/examples/07-objects.gsve
+            docs/examples/08-nested-data.gsve
+            docs/examples/09-if-else.gsve
+            docs/examples/10-while.gsve
+            docs/examples/11-for-array.gsve
+            docs/examples/12-for-string.gsve
+            docs/examples/13-break.gsve
+            docs/examples/14-continue.gsve
+            docs/examples/15-functions.gsve
+            docs/examples/16-optional-argument.gsve
+            docs/examples/17-function-value.gsve
+            docs/examples/18-closure.gsve
+            docs/examples/19-counter-closure.gsve
+            docs/examples/20-data-processing.gsve
+            docs/examples/21-functions-and-data.gsve
+            docs/examples/22-matrix.gsve
+            docs/examples/23-type-inspection.gsve
+            docs/examples/24-lengths.gsve
+            docs/examples/25-dump-target.gsve
+          )
+
+          for file in "${examples[@]}"; do
+            echo "Running $file"
+            ./greenServeFE "$file"
+          done
+
+      - name: Run core VM and built-in regression tests
+        run: |
+          set -euo pipefail
+          output="$(./greenServeFE tests/core-builtins.gsve)"
+          printf '%s\n' "$output"
+          grep -Fq "GREEN_SERVE_FE_CORE_BUILTINS_PASS" <<<"$output"
+          smoke="$(./greenServeFE tests/vm-smoke.gsve)"
+          printf '%s\n' "$smoke"
+          grep -Fq "vm ok" <<<"$smoke"
+
+      - name: Verify .gsve script imports
+        run: |
+          set -euo pipefail
+          output="$(./greenServeFE tests/script_imports.gsve)"
+          printf '%s\n' "$output"
+          grep -Fq "GREEN_SERVE_FE_SCRIPT_IMPORTS_PASS" <<<"$output"
+          relative="$(./greenServeFE tests/script_imports/runner.gsve)"
+          printf '%s\n' "$relative"
+          grep -Fq "GREEN_SERVE_FE_RELATIVE_SCRIPT_IMPORT_PASS" <<<"$relative"
+
+      - name: Verify VM profiler
+        run: |
+          set -euo pipefail
+          profile_output="$(./greenServeFE --profile tests/profiler-smoke.gsve)"
+          printf '%s\n' "$profile_output"
+          grep -Fq "=== greenServeFE VM profiler ===" <<<"$profile_output"
+          grep -Fq "Executed bytecode instructions:" <<<"$profile_output"
+          grep -Fq "Opcode counts:" <<<"$profile_output"
+          grep -Fq "Hot source locations" <<<"$profile_output"
+          grep -Fq "CALL opcodes:" <<<"$profile_output"
+          grep -Fq "Function timing" <<<"$profile_output"
+          grep -Fq "profiler smoke: 15" <<<"$profile_output"
+
+      - name: Verify documentation coverage
+        run: |
+          set -euo pipefail
+
+          test -f docs/README.md
+          test -f docs/book/00-preface.md
+          test -f docs/book/15-language-reference.md
+          test -f docs/reference/language.md
+          test -f docs/reference/native-api.md
+          test -f docs/reference/profiler.md
+          test -f docs/reference/server.md
+          test -f docs/reference/gsnum.md
+          test -f docs/reference/gs-table.md
+          test -f docs/examples/README.md
+          test -f docs/examples/29-server-basic.gsve
+          test -f docs/examples/34-server-api-client.gsve
+
+          test "$(find docs/book -maxdepth 1 -name '*.md' | wc -l)" -ge 16
+          test "$(find docs/examples -maxdepth 1 -name '*.gsve' | wc -l)" -ge 30
+
+      - name: Assemble book
+        run: |
+          set -euo pipefail
+
+          rm -rf dist
+          mkdir -p dist
+
+          for file in docs/book/*.md; do
+            cat "$file"
+            printf '\n\n'
+          done > dist/greenServeFE-book.md
+
+      - name: Build HTML edition
+        run: |
+          set -euo pipefail
+
+          pandoc dist/greenServeFE-book.md \
+            --standalone \
+            --toc \
+            --number-sections \
+            --metadata title="greenServeFE Book" \
+            --metadata author="greenServe" \
+            -o dist/greenServeFE-book.html
+
+      - name: Build PDF edition
+        run: |
+          set -euo pipefail
+
+          pandoc dist/greenServeFE-book.md \
+            --pdf-engine=xelatex \
+            --toc \
+            --number-sections \
+            --metadata title="greenServeFE Book" \
+            --metadata author="greenServe" \
+            -V geometry:margin=25mm \
+            -V fontsize=11pt \
+            -o dist/greenServeFE-book.pdf
+
+      - name: Build documentation manifest
+        run: |
+          set -euo pipefail
+          find docs -type f -print | sort > dist/documentation-files.txt
+
+      - name: Package greenServeFE Linux binary
+        run: |
+          set -euo pipefail
+
+          package_dir="dist/greenServeFE-linux-x86_64"
+          mkdir -p "$package_dir"
+          test -x ./greenServeFE
+          cp ./greenServeFE "$package_dir/greenServeFE"
+          chmod +x "$package_dir/greenServeFE"
+
+          if [ -f README.md ]; then
+            cp README.md "$package_dir/README.md"
+          fi
+
+          if [ -d modules ]; then
+            cp -R modules "$package_dir/modules"
+          fi
+
+          if [ -d /usr/local/lib/modules ]; then
+            cp -R /usr/local/lib/modules "$package_dir/installed-modules"
+          fi
+
+          (
+            cd dist
+            zip -r greenServeFE-linux-x86_64.zip greenServeFE-linux-x86_64
+          )
+
+          test -s dist/greenServeFE-linux-x86_64.zip
+          unzip -l dist/greenServeFE-linux-x86_64.zip
+
+      - name: Publish binary and documentation to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: greenServeFE-documentation-latest
+          name: greenServeFE Documentation and Build
+          body: |
+            Latest manually built greenServeFE Linux x86_64 binary
+            and documentation editions.
+
+            Assets are updated when this workflow completes successfully.
+          files: |
+            dist/greenServeFE-linux-x86_64.zip
+            dist/greenServeFE-book.pdf
+            dist/greenServeFE-book.html
+            dist/greenServeFE-book.md
+            dist/documentation-files.txt
+          overwrite_files: true
+          make_latest: true
+          fail_on_unmatched_files: true

@@ -1,0 +1,47 @@
+name: Build filesystem module
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential zip
+
+      - name: Build filesystem module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cc -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 \
+            -std=c11 -O2 -Wall -Wextra -Wpedantic \
+            -fPIC -shared -I. -o dist/filesystem.so filesystem.c
+
+      - name: Package filesystem module
+        run: |
+          set -euo pipefail
+          cp filesystem.c module.h value.h dist/
+          zip -j dist/filesystem-linux-x86_64.zip \
+            dist/filesystem.so dist/filesystem.c dist/module.h dist/value.h
+          sha256sum dist/filesystem.so > dist/filesystem.so.sha256
+          sha256sum dist/filesystem-linux-x86_64.zip > dist/filesystem-linux-x86_64.zip.sha256
+
+      - name: Publish filesystem module release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: filesystem-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: greenServeFE filesystem module build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/filesystem-linux-x86_64.zip
+            dist/filesystem.so
+            dist/filesystem.so.sha256
+            dist/filesystem-linux-x86_64.zip.sha256

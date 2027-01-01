@@ -1,0 +1,614 @@
+# Firebase REST client for greenServeFE.
+# Package: firebase
+# Import: import firebase;
+#
+# Supports Firebase Authentication, Realtime Database, Cloud Firestore,
+# Cloud Storage text operations, and HTTP Cloud Functions.
+# Uses HTTPS REST APIs through the native server module. No C compilation.
+
+import server;
+import filesystem;
+import system;
+import gs_json;
+
+define version = "1.0.0";
+define auth_base = "https://identitytoolkit.googleapis.com/v1";
+define secure_token_base = "https://securetoken.googleapis.com/v1";
+define firestore_base = "https://firestore.googleapis.com/v1";
+define storage_base = "https://firebasestorage.googleapis.com/v0/b";
+define upload_base = "https://storage.googleapis.com/upload/storage/v1";
+define firebase_config = null;
+define firebase_session = null;
+
+define home_dir = system.env_get("HOME");
+if (home_dir == null) {
+    home_dir = ".";
+} else {
+}
+define session_dir = home_dir + "/.config/greenservefe";
+define session_path = session_dir + "/firebase-session.json";
+
+func _ok(status) {
+    return status >= 200 && status < 300;
+}
+
+func _result(response) {
+    if (response == null) {
+        return {"ok": false, "status": 0, "data": null, "error": "No HTTP response"};
+    } else {
+    }
+    define data = null;
+    if (response.body != null && len(response.body) > 0) {
+        data = gs_json.parse(response.body);
+        if (data == null) {
+            data = response.body;
+        } else {
+        }
+    } else {
+    }
+    define output = {
+        "ok": _ok(response.status),
+        "status": response.status,
+        "data": data,
+        "body": response.body,
+        "url": response.url,
+        "error": response.error
+    };
+    if (!_ok(response.status) && data != null && data.error != null) {
+        output["error"] = data.error;
+    } else {
+    }
+    return output;
+}
+
+func _headers(content_type, authenticated) {
+    define headers = {
+        "Accept": "application/json",
+        "User-Agent": "greenServeFE-firebase/" + version
+    };
+    if (content_type != null) {
+        headers["Content-Type"] = content_type;
+    } else {
+    }
+    if (authenticated) {
+        define token = auth_token();
+        if (token != null) {
+            headers["Authorization"] = "Bearer " + token;
+        } else {
+        }
+    } else {
+    }
+    return headers;
+}
+
+func _request(method, url, body, content_type, authenticated) {
+    return _result(server.request(
+        method,
+        url,
+        body,
+        _headers(content_type, authenticated)
+    ));
+}
+
+func initialize(config) {
+    if (config == null || config.apiKey == null || config.projectId == null) {
+        return {"ok": false, "error": "initialize requires apiKey and projectId"};
+    } else {
+    }
+    firebase_config = config;
+    return {
+        "ok": true,
+        "name": "firebase",
+        "version": version,
+        "projectId": config.projectId,
+        "databaseURL": firebase_config.databaseURL,
+        "storageBucket": firebase_config.storageBucket
+    };
+}
+
+func is_initialized() {
+    return firebase_config != null;
+}
+
+func _require_init() {
+    if (firebase_config == null) {
+        print("Firebase is not initialized. Call firebase.initialize(config) first.");
+        return false;
+    } else {
+        return true;
+    }
+}
+
+func _api_key() {
+    if (!_require_init()) {
+        return null;
+    } else {
+    }
+    return firebase_config.apiKey;
+}
+
+func _session_load() {
+    if (firebase_session != null) {
+        return firebase_session;
+    } else {
+    }
+    define raw = filesystem.read_text(session_path);
+    if (raw == null || len(raw) == 0) {
+        return null;
+    } else {
+    }
+    firebase_session = gs_json.parse(raw);
+    return firebase_session;
+}
+
+func _session_save(session) {
+    filesystem.mkdirs(session_dir, 448);
+    filesystem.chmod(session_dir, 448);
+    define ok = filesystem.write_text(session_path, gs_json.stringify(session));
+    if (ok) {
+        filesystem.chmod(session_path, 384);
+        firebase_session = session;
+        return true;
+    } else {
+        return false;
+    }
+}
+
+func auth_token() {
+    define session = _session_load();
+    if (session == null || session.idToken == null || len(session.idToken) == 0) {
+        return null;
+    } else {
+    }
+    return session.idToken;
+}
+
+func auth_refresh_token() {
+    define session = _session_load();
+    if (session == null || session.refreshToken == null) {
+        return null;
+    } else {
+    }
+    return session.refreshToken;
+}
+
+func _auth_post(endpoint, payload) {
+    define key = _api_key();
+    if (key == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request(
+        "POST",
+        auth_base + "/" + endpoint + "?key=" + server.url_encode(key),
+        gs_json.stringify(payload),
+        "application/json",
+        false
+    );
+}
+
+func _auth_store(result) {
+    if (result == null || !result.ok || result.data == null ||
+        result.data.idToken == null || result.data.refreshToken == null) {
+        return result;
+    } else {
+    }
+    if (!_session_save(result.data)) {
+        return {"ok": false, "error": "Authentication succeeded but session could not be saved"};
+    } else {
+    }
+    return result;
+}
+
+func auth_signup(email, password) {
+    return _auth_store(_auth_post("accounts:signUp", {
+        "email": email,
+        "password": password,
+        "returnSecureToken": true
+    }));
+}
+
+func auth_signin(email, password) {
+    return _auth_store(_auth_post("accounts:signInWithPassword", {
+        "email": email,
+        "password": password,
+        "returnSecureToken": true
+    }));
+}
+
+func auth_anonymous() {
+    return _auth_store(_auth_post("accounts:signUp", {
+        "returnSecureToken": true
+    }));
+}
+
+func auth_refresh() {
+    define refresh = auth_refresh_token();
+    define key = _api_key();
+    if (refresh == null || key == null) {
+        return {"ok": false, "error": "No refresh token or Firebase configuration"};
+    } else {
+    }
+    define response = _request(
+        "POST",
+        secure_token_base + "/token?key=" + server.url_encode(key),
+        "grant_type=refresh_token&refresh_token=" + server.url_encode(refresh),
+        "application/x-www-form-urlencoded",
+        false
+    );
+    if (!response.ok || response.data == null) {
+        return response;
+    } else {
+    }
+    define updated = {
+        "idToken": response.data.id_token,
+        "refreshToken": response.data.refresh_token,
+        "expiresIn": response.data.expires_in,
+        "user_id": response.data.user_id,
+        "token_type": response.data.token_type
+    };
+    if (!_session_save(updated)) {
+        return {"ok": false, "error": "Could not save refreshed Firebase session"};
+    } else {
+    }
+    return {"ok": true, "status": response.status, "data": updated};
+}
+
+func auth_signout() {
+    filesystem.write_text(session_path, "");
+    firebase_session = null;
+    return {"ok": true};
+}
+
+func auth_current_user() {
+    define token = auth_token();
+    define key = _api_key();
+    if (token == null || key == null) {
+        return {"ok": false, "error": "Sign in first"};
+    } else {
+    }
+    return _auth_post("accounts:lookup", {"idToken": token});
+}
+
+func auth_update_profile(display_name, photo_url) {
+    define token = auth_token();
+    if (token == null) {
+        return {"ok": false, "error": "Sign in first"};
+    } else {
+    }
+    define payload = {"idToken": token, "returnSecureToken": true};
+    if (display_name != null) {
+        payload["displayName"] = display_name;
+    } else {
+    }
+    if (photo_url != null) {
+        payload["photoUrl"] = photo_url;
+    } else {
+    }
+    return _auth_store(_auth_post("accounts:update", payload));
+}
+
+func auth_send_password_reset(email) {
+    return _auth_post("accounts:sendOobCode", {
+        "requestType": "PASSWORD_RESET",
+        "email": email
+    });
+}
+
+func auth_send_email_verification() {
+    define token = auth_token();
+    if (token == null) {
+        return {"ok": false, "error": "Sign in first"};
+    } else {
+    }
+    return _auth_post("accounts:sendOobCode", {
+        "requestType": "VERIFY_EMAIL",
+        "idToken": token
+    });
+}
+
+func _encode_path(path) {
+    define output = "";
+    define segment = "";
+    for (character in path) {
+        if (character == "/") {
+            output = output + server.url_encode(segment) + "/";
+            segment = "";
+        } else {
+            segment = segment + character;
+        }
+    }
+    return output + server.url_encode(segment);
+}
+
+func _rtdb_url(path) {
+    if (!_require_init()) {
+        return null;
+    } else {
+    }
+    define base = firebase_config.databaseURL;
+    if (base == null || len(base) == 0) {
+        return null;
+    } else {
+    }
+    define clean = path;
+    if (clean == null || clean == "") {
+        clean = "/";
+    } else {
+    }
+    if (clean[0] != "/") {
+        clean = "/" + clean;
+    } else {
+    }
+    define url = base + _encode_path(clean) + ".json";
+    define token = auth_token();
+    if (token != null) {
+        url = url + "?auth=" + server.url_encode(token);
+    } else {
+    }
+    return url;
+}
+
+func database_get(path) {
+    define url = _rtdb_url(path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("GET", url, null, null, false);
+}
+
+func database_set(path, value) {
+    define url = _rtdb_url(path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("PUT", url, gs_json.stringify(value), "application/json", false);
+}
+
+func database_update(path, value) {
+    define url = _rtdb_url(path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("PATCH", url, gs_json.stringify(value), "application/json", false);
+}
+
+func database_push(path, value) {
+    define url = _rtdb_url(path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("POST", url, gs_json.stringify(value), "application/json", false);
+}
+
+func database_remove(path) {
+    define url = _rtdb_url(path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("DELETE", url, null, null, false);
+}
+
+func _firestore_root() {
+    if (!_require_init()) {
+        return null;
+    } else {
+    }
+    return firestore_base + "/projects/" + server.url_encode(firebase_config.projectId) +
+        "/databases/(default)/documents";
+}
+
+func _firestore_path(path) {
+    define root = _firestore_root();
+    if (root == null) {
+        return null;
+    } else {
+    }
+    return root + "/" + _encode_path(path);
+}
+
+func _firestore_value(value) {
+    if (value == null) {
+        return {"nullValue": "NULL_VALUE"};
+    } else {
+    }
+    define kind = gs_json.type(value);
+    if (kind == "string") {
+        return {"stringValue": value};
+    } else {
+    }
+    if (kind == "number") {
+        return {"doubleValue": value};
+    } else {
+    }
+    if (kind == "boolean") {
+        return {"booleanValue": value};
+    } else {
+    }
+    if (kind == "array") {
+        define values = [];
+        for (item in value) {
+            push(values, _firestore_value(item));
+        }
+        return {"arrayValue": {"values": values}};
+    } else {
+    }
+    if (kind == "object") {
+        define fields = {};
+        define keys = gs_json.keys(value);
+        for (key in keys) {
+            fields[key] = _firestore_value(value[key]);
+        }
+        return {"mapValue": {"fields": fields}};
+    } else {
+    }
+    return {"stringValue": str(value)};
+}
+
+func _firestore_fields(data) {
+    define fields = {};
+    define keys = gs_json.keys(data);
+    for (key in keys) {
+        fields[key] = _firestore_value(data[key]);
+    }
+    return fields;
+}
+
+func firestore_get(document_path) {
+    define url = _firestore_path(document_path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("GET", url, null, null, true);
+}
+
+func firestore_set(document_path, data) {
+    define url = _firestore_path(document_path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    define payload = {"fields": _firestore_fields(data)};
+    return _request("PATCH", url, gs_json.stringify(payload), "application/json", true);
+}
+
+func firestore_update(document_path, data) {
+    define keys = gs_json.keys(data);
+    define query = "";
+    for (key in keys) {
+        if (query == "") {
+            query = "?updateMask.fieldPaths=" + server.url_encode(key);
+        } else {
+            query = query + "&updateMask.fieldPaths=" + server.url_encode(key);
+        }
+    }
+    define url = _firestore_path(document_path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    define payload = {"fields": _firestore_fields(data)};
+    return _request("PATCH", url + query, gs_json.stringify(payload), "application/json", true);
+}
+
+func firestore_delete(document_path) {
+    define url = _firestore_path(document_path);
+    if (url == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    return _request("DELETE", url, null, null, true);
+}
+
+func firestore_list(collection_path, page_size, page_token) {
+    define root = _firestore_path(collection_path);
+    if (root == null) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    define url = root + "?pageSize=" + str(page_size);
+    if (page_token != null && len(page_token) > 0) {
+        url = url + "&pageToken=" + server.url_encode(page_token);
+    } else {
+    }
+    return _request("GET", url, null, null, true);
+}
+
+func _storage_object_url(object_path) {
+    if (!_require_init() || firebase_config.storageBucket == null) {
+        return null;
+    } else {
+    }
+    return storage_base + "/" + server.url_encode(firebase_config.storageBucket) +
+        "/o/" + server.url_encode(object_path);
+}
+
+func storage_list(prefix) {
+    if (!_require_init() || firebase_config.storageBucket == null) {
+        return {"ok": false, "error": "storageBucket is required"};
+    } else {
+    }
+    define url = storage_base + "/" + server.url_encode(firebase_config.storageBucket) + "/o";
+    if (prefix != null && len(prefix) > 0) {
+        url = url + "?prefix=" + server.url_encode(prefix);
+    } else {
+    }
+    return _request("GET", url, null, null, true);
+}
+
+func storage_upload_text(object_path, content, content_type) {
+    if (!_require_init() || firebase_config.storageBucket == null) {
+        return {"ok": false, "error": "storageBucket is required"};
+    } else {
+    }
+    define mime = content_type;
+    if (mime == null || len(mime) == 0) {
+        mime = "text/plain";
+    } else {
+    }
+    define url = storage_base + "/" + server.url_encode(firebase_config.storageBucket) +
+        "/o?uploadType=media&name=" + server.url_encode(object_path);
+    return _request("POST", url, content, mime, true);
+}
+
+func storage_download_text(object_path) {
+    define metadata_url = _storage_object_url(object_path);
+    if (metadata_url == null) {
+        return {"ok": false, "error": "storageBucket is required"};
+    } else {
+    }
+    define media_url = metadata_url + "?alt=media";
+    return _request("GET", media_url, null, null, true);
+}
+
+func storage_delete(object_path) {
+    define url = _storage_object_url(object_path);
+    if (url == null) {
+        return {"ok": false, "error": "storageBucket is required"};
+    } else {
+    }
+    return _request("DELETE", url, null, null, true);
+}
+
+func functions_call(function_name, payload, region) {
+    if (!_require_init()) {
+        return {"ok": false, "error": "Firebase is not initialized"};
+    } else {
+    }
+    define location = region;
+    if (location == null || len(location) == 0) {
+        location = "us-central1";
+    } else {
+    }
+    define url = "https://" + location + "-" + firebase_config.projectId +
+        ".cloudfunctions.net/" + _encode_path(function_name);
+    return _request("POST", url, gs_json.stringify(payload), "application/json", true);
+}
+
+func module_info() {
+    return {
+        "name": "firebase",
+        "version": version,
+        "status": "ready",
+        "transport": "Firebase HTTPS REST APIs",
+        "features": [
+            "Firebase project initialization",
+            "Email and password authentication",
+            "Anonymous authentication",
+            "Refresh token and local session storage",
+            "Current user lookup and profile updates",
+            "Password reset and email verification",
+            "Realtime Database get, set, update, push and delete",
+            "Cloud Firestore document get, set, update, delete and list",
+            "Firestore value encoding for strings, numbers, booleans, arrays and maps",
+            "Cloud Storage object listing, text upload, text download and delete",
+            "HTTP Cloud Functions invocation"
+        ]
+    };
+}

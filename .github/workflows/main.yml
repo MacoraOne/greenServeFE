@@ -16,8 +16,9 @@ jobs:
 
       - name: Build greenServeFE
         run: |
-          make clean all
+          make clean all LDFLAGS="-Wl,--export-dynamic"
           test -x ./greenServeFE
+          nm -D --defined-only ./greenServeFE | grep -Eq '[[:space:]]gs_null$'
           ./greenServeFE --help || true
 
       - name: Package binary

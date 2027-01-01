@@ -1,0 +1,1583 @@
+# Flexible JSON-backed accounting and business records for greenServeFE.
+# Package: account
+# Import: import account;
+#
+# Data is stored in one JSON document. No database engine is required.
+# Journal entries are append-only; correct mistakes with reverse_entry().
+# Monetary values are stored as integer minor units at the selected precision.
+#
+# This is a flexible bookkeeping foundation, not a jurisdiction-certified
+# accounting, tax, payroll, or government financial-compliance system.
+
+import server;
+import gs_compute;
+import filesystem;
+import gs_json;
+
+define version = "1.0.0";
+define _store = null;
+define _file_path = "./account.json";
+define _currency = "USD";
+define _precision = 2;
+define _title = "Account Management";
+define _css = "";
+
+func _round_number(value) {
+    define result = gs_compute.round([value]);
+    if (result == null || type(result) != "array" || len(result) == 0) {
+        return null;
+    } else {
+        return result[0];
+    }
+}
+
+func _scale_for(precision) {
+    define value = 1;
+    for (i in range(precision)) {
+        value = value * 10;
+    }
+    return value;
+}
+
+func _scale() {
+    return _scale_for(_precision);
+}
+
+func _new_store() {
+    return {
+        format: "greenServeFE-account-json",
+        version: 1,
+        next_record_id: 1,
+        next_journal_id: 1,
+        collections: [],
+        records: [],
+        journal: []
+    };
+}
+
+func _store_valid(value) {
+    return value != null && type(value) == "object" &&
+        type(value.collections) == "array" &&
+        type(value.records) == "array" &&
+        type(value.journal) == "array";
+}
+
+func _save() {
+    if (_store == null || _file_path == null) {
+        return false;
+    } else {
+    }
+
+    define content = gs_json.stringify(_store);
+    if (content == null) {
+        print("account: JSON serialization failed.");
+        return false;
+    } else {
+    }
+
+    define temporary_path = _file_path + ".tmp";
+    if (!filesystem.write_text(temporary_path, content)) {
+        print("account: could not write temporary JSON file: " + temporary_path);
+        return false;
+    } else {
+    }
+
+    if (filesystem.rename(temporary_path, _file_path)) {
+        return true;
+    } else {
+        if (filesystem.write_text(_file_path, content)) {
+            filesystem.remove(temporary_path);
+            return true;
+        } else {
+            print("account: could not replace JSON data file: " + _file_path);
+            return false;
+        }
+    }
+}
+
+func configure(options) {
+    if (options == null) {
+        options = {};
+    } else {
+    }
+    if (type(options) != "object") {
+        return false;
+    } else {
+    }
+
+    define requested_file = null;
+    if (has(options, "file")) {
+        requested_file = options.file;
+    } else {
+    }
+    if (has(options, "path")) {
+        requested_file = options.path;
+    } else {
+    }
+
+    if (requested_file != null) {
+        if (type(requested_file) != "string" || len(requested_file) == 0) {
+            return false;
+        } else {
+        }
+        if (_store != null && requested_file != _file_path) {
+            if (!close()) {
+                return false;
+            } else {
+            }
+        } else {
+        }
+        _file_path = requested_file;
+    } else {
+    }
+
+    if (has(options, "currency") && options.currency != null) {
+        if (type(options.currency) != "string" || len(options.currency) == 0) {
+            return false;
+        } else {
+            _currency = options.currency;
+        }
+    } else {
+    }
+
+    if (has(options, "precision") && options.precision != null) {
+        if (type(options.precision) != "number" ||
+            options.precision < 0 || options.precision > 4 ||
+            _round_number(options.precision) != options.precision) {
+            return false;
+        } else {
+            _precision = options.precision;
+        }
+    } else {
+    }
+
+    if (has(options, "title") && options.title != null) {
+        _title = str(options.title);
+    } else {
+    }
+    if (has(options, "css") && options.css != null) {
+        _css = str(options.css);
+    } else {
+    }
+
+    if (_store != null) {
+        return _save();
+    } else {
+        return true;
+    }
+}
+
+func init(path) {
+    if (path != null) {
+        if (type(path) != "string" || len(path) == 0) {
+            return false;
+        } else {
+        }
+        if (_store != null && path != _file_path) {
+            if (!close()) {
+                return false;
+            } else {
+            }
+        } else {
+        }
+        _file_path = path;
+    } else {
+    }
+
+    if (_store != null) {
+        return true;
+    } else {
+    }
+
+    if (filesystem.exists(_file_path)) {
+        define source = filesystem.read_text(_file_path);
+        if (source == null) {
+            print("account: could not read JSON data file: " + _file_path);
+            return false;
+        } else {
+        }
+        define parsed = gs_json.parse(source);
+        if (!_store_valid(parsed)) {
+            print("account: JSON data file is invalid or has an unsupported format: " + _file_path);
+            return false;
+        } else {
+            _store = parsed;
+        }
+    } else {
+        _store = _new_store();
+        if (!_save()) {
+            _store = null;
+            return false;
+        } else {
+        }
+    }
+
+    if (_store.next_record_id == null || type(_store.next_record_id) != "number") {
+        _store.next_record_id = 1;
+    } else {
+    }
+    if (_store.next_journal_id == null || type(_store.next_journal_id) != "number") {
+        _store.next_journal_id = 1;
+    } else {
+    }
+    return true;
+}
+
+func close() {
+    if (_store == null) {
+        return true;
+    } else {
+    }
+    if (!_save()) {
+        return false;
+    } else {
+    }
+    _store = null;
+    return true;
+}
+
+func _ready() {
+    if (_store == null) {
+        return init(null);
+    } else {
+        return true;
+    }
+}
+
+func _money_minor(amount, precision) {
+    if (precision == null || type(precision) != "number") {
+        precision = _precision;
+    } else {
+    }
+    if (type(amount) != "number" || amount < 0 ||
+        precision < 0 || precision > 4 ||
+        _round_number(precision) != precision) {
+        return null;
+    } else {
+    }
+
+    define scaled = amount * _scale_for(precision);
+    if (scaled > 9007199254740991) {
+        return null;
+    } else {
+    }
+    return _round_number(scaled);
+}
+
+func _money_amount(minor, precision) {
+    if (precision == null || type(precision) != "number") {
+        precision = _precision;
+    } else {
+    }
+    return minor / _scale_for(precision);
+}
+
+func _collection_index(name) {
+    if (!_ready()) {
+        return -1;
+    } else {
+    }
+    define index = 0;
+    for (item in _store.collections) {
+        if (item.name == name) {
+            return index;
+        } else {
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
+func _collection_row(name) {
+    define index = _collection_index(name);
+    if (index < 0) {
+        return null;
+    } else {
+        return _store.collections[index];
+    }
+}
+
+func define_collection(name, fields, options) {
+    if (!_ready() || type(name) != "string" ||
+        len(name) == 0 || len(name) > 80) {
+        return false;
+    } else {
+    }
+    if (fields == null) {
+        fields = [];
+    } else {
+    }
+    if (options == null) {
+        options = {};
+    } else {
+    }
+    if (type(fields) != "array" || type(options) != "object") {
+        return false;
+    } else {
+    }
+
+    for (field in fields) {
+        if (type(field) != "object" || !has(field, "name") ||
+            type(field.name) != "string" || len(field.name) == 0) {
+            return false;
+        } else {
+        }
+    }
+
+    define index = _collection_index(name);
+    define value = {name: name, fields: clone(fields), options: clone(options)};
+    if (index < 0) {
+        push(_store.collections, value);
+    } else {
+        _store.collections[index] = value;
+    }
+    return _save();
+}
+
+func set_collection_options(collection, options) {
+    if (type(options) != "object") {
+        return false;
+    } else {
+    }
+    define row = _collection_row(collection);
+    if (row == null) {
+        return false;
+    } else {
+    }
+    row.options = clone(options);
+    return _save();
+}
+
+func add_field(collection, field) {
+    if (!_ready() || type(field) != "object" || !has(field, "name") ||
+        type(field.name) != "string" || len(field.name) == 0) {
+        return false;
+    } else {
+    }
+
+    define row = _collection_row(collection);
+    if (row == null) {
+        return false;
+    } else {
+    }
+    for (existing in row.fields) {
+        if (existing.name == field.name) {
+            return false;
+        } else {
+        }
+    }
+    push(row.fields, clone(field));
+    return _save();
+}
+
+func update_field(collection, field_name, changes) {
+    if (type(changes) != "object") {
+        return false;
+    } else {
+    }
+    define row = _collection_row(collection);
+    if (row == null) {
+        return false;
+    } else {
+    }
+    for (field in row.fields) {
+        if (field.name == field_name) {
+            for (key in keys(changes)) {
+                field[key] = changes[key];
+            }
+            return _save();
+        } else {
+        }
+    }
+    return false;
+}
+
+func remove_field(collection, field_name) {
+    define row = _collection_row(collection);
+    if (row == null) {
+        return false;
+    } else {
+    }
+    define remaining = [];
+    for (field in row.fields) {
+        if (field.name != field_name) {
+            push(remaining, field);
+        } else {
+        }
+    }
+    if (len(remaining) == len(row.fields)) {
+        return false;
+    } else {
+    }
+    row.fields = remaining;
+    return _save();
+}
+
+func list_collections() {
+    if (!_ready()) {
+        return [];
+    } else {
+    }
+    return clone(_store.collections);
+}
+
+func delete_collection(name) {
+    if (!_ready()) {
+        return false;
+    } else {
+    }
+    if (name == "accounts" && len(_store.journal) > 0) {
+        return false;
+    } else {
+    }
+    define collections = [];
+    for (item in _store.collections) {
+        if (item.name != name) {
+            push(collections, item);
+        } else {
+        }
+    }
+    if (len(collections) == len(_store.collections)) {
+        return false;
+    } else {
+    }
+    define records = [];
+    for (record in _store.records) {
+        if (record.collection != name) {
+            push(records, record);
+        } else {
+        }
+    }
+    _store.collections = collections;
+    _store.records = records;
+    return _save();
+}
+
+func _field_declared(fields, name) {
+    for (field in fields) {
+        if (field.name == name) {
+            return true;
+        } else {
+        }
+    }
+    return false;
+}
+
+func _apply_defaults(collection, data) {
+    define row = _collection_row(collection);
+    define output = clone(data);
+    if (row == null) {
+        return output;
+    } else {
+    }
+    for (field in row.fields) {
+        if (!has(output, field.name) && has(field, "default")) {
+            output[field.name] = clone(field.default);
+        } else {
+        }
+    }
+    return output;
+}
+
+func _validate_record(collection, data) {
+    if (type(data) != "object") {
+        return false;
+    } else {
+    }
+
+    define row = _collection_row(collection);
+    if (row == null) {
+        if (!define_collection(collection, [], {})) {
+            return false;
+        } else {
+            row = _collection_row(collection);
+        }
+    } else {
+    }
+
+    for (field in row.fields) {
+        if (field.required == true &&
+            (!has(data, field.name) || data[field.name] == null ||
+             data[field.name] == "")) {
+            return false;
+        } else {
+        }
+
+        if (has(data, field.name) && data[field.name] != null &&
+            has(field, "type")) {
+            define actual_type = type(data[field.name]);
+            if (field.type == "string" && actual_type != "string") {
+                return false;
+            } else {
+            }
+            if (field.type == "number" && actual_type != "number") {
+                return false;
+            } else {
+            }
+            if (field.type == "boolean" && actual_type != "bool" &&
+                actual_type != "boolean") {
+                return false;
+            } else {
+            }
+            if (field.type == "array" && actual_type != "array") {
+                return false;
+            } else {
+            }
+            if (field.type == "object" && actual_type != "object") {
+                return false;
+            } else {
+            }
+        } else {
+        }
+    }
+
+    if (row.options.strict == true) {
+        for (key in keys(data)) {
+            if (!_field_declared(row.fields, key)) {
+                return false;
+            } else {
+            }
+        }
+    } else {
+    }
+    return true;
+}
+
+func create_record(collection, data) {
+    if (!_ready() || type(collection) != "string" || type(data) != "object") {
+        return null;
+    } else {
+    }
+
+    define prepared = _apply_defaults(collection, data);
+    if (!_validate_record(collection, prepared)) {
+        return null;
+    } else {
+    }
+
+    if (collection == "accounts" && has(prepared, "code") &&
+        _find_account(prepared.code) != null) {
+        return null;
+    } else {
+    }
+
+    define id = _store.next_record_id;
+    _store.next_record_id = id + 1;
+    define record = clone(prepared);
+    record.id = id;
+    record.collection = collection;
+    push(_store.records, record);
+
+    if (!_save()) {
+        return null;
+    } else {
+        return {ok: true, id: id, collection: collection, data: clone(prepared)};
+    }
+}
+
+func _record_payload(record) {
+    define clean = {};
+    for (key in keys(record)) {
+        if (key != "id" && key != "collection") {
+            clean[key] = record[key];
+        } else {
+        }
+    }
+    return clean;
+}
+
+func get_record(collection, id) {
+    if (!_ready()) {
+        return null;
+    } else {
+    }
+    define numeric_id = num(id);
+    for (record in _store.records) {
+        if (record.collection == collection && record.id == numeric_id) {
+            return clone(record);
+        } else {
+        }
+    }
+    return null;
+}
+
+func list_records(collection, limit, offset) {
+    if (!_ready() || type(collection) != "string") {
+        return [];
+    } else {
+    }
+    if (limit == null || type(limit) != "number" || limit < 1) {
+        limit = 100;
+    } else {
+    }
+    if (limit > 5000) {
+        limit = 5000;
+    } else {
+    }
+    if (offset == null || type(offset) != "number" || offset < 0) {
+        offset = 0;
+    } else {
+    }
+
+    define output = [];
+    define skipped = 0;
+    for (record in _store.records) {
+        if (record.collection == collection) {
+            if (skipped >= offset && len(output) < limit) {
+                push(output, clone(record));
+            } else {
+            }
+            skipped = skipped + 1;
+        } else {
+        }
+    }
+    return output;
+}
+
+func records(collection, limit, offset) {
+    return list_records(collection, limit, offset);
+}
+
+func collection_items(collection, limit, offset) {
+    return list_records(collection, limit, offset);
+}
+
+func find_record(collection, id) {
+    return get_record(collection, id);
+}
+
+func find_records(collection, filters, limit) {
+    if (!_ready()) {
+        return [];
+    } else {
+    }
+    if (filters == null) {
+        filters = {};
+    } else {
+    }
+    if (type(filters) != "object") {
+        return [];
+    } else {
+    }
+    if (limit == null || type(limit) != "number" || limit < 1) {
+        limit = 500;
+    } else {
+    }
+    define output = [];
+    for (record in _store.records) {
+        if (record.collection == collection) {
+            define matched = true;
+            for (key in keys(filters)) {
+                if (!has(record, key) || record[key] != filters[key]) {
+                    matched = false;
+                } else {
+                }
+            }
+            if (matched && len(output) < limit) {
+                push(output, clone(record));
+            } else {
+            }
+        } else {
+        }
+    }
+    return output;
+}
+
+func count_records(collection) {
+    if (!_ready()) {
+        return 0;
+    } else {
+    }
+    define count = 0;
+    for (record in _store.records) {
+        if (record.collection == collection) {
+            count = count + 1;
+        } else {
+        }
+    }
+    return count;
+}
+
+func update_record(collection, id, changes) {
+    if (!_ready() || type(changes) != "object") {
+        return null;
+    } else {
+    }
+    define numeric_id = num(id);
+    define index = 0;
+    for (current in _store.records) {
+        if (current.collection == collection && current.id == numeric_id) {
+            define updated = _record_payload(current);
+            for (key in keys(changes)) {
+                updated[key] = changes[key];
+            }
+            updated = _apply_defaults(collection, updated);
+            if (!_validate_record(collection, updated)) {
+                return null;
+            } else {
+            }
+
+            if (collection == "accounts" &&
+                (updated.code != current.code || updated.type != current.type ||
+                 updated.currency != current.currency) &&
+                _account_used(current.code)) {
+                return null;
+            } else {
+            }
+
+            if (collection == "accounts" && has(updated, "code")) {
+                define duplicate = _find_account(updated.code);
+                if (duplicate != null && duplicate.id != numeric_id) {
+                    return null;
+                } else {
+                }
+            } else {
+            }
+
+            updated.id = current.id;
+            updated.collection = collection;
+            _store.records[index] = updated;
+            if (_save()) {
+                return clone(updated);
+            } else {
+                return null;
+            }
+        } else {
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+func delete_record(collection, id) {
+    if (!_ready()) {
+        return false;
+    } else {
+    }
+    define numeric_id = num(id);
+    define current = get_record(collection, numeric_id);
+    if (current == null) {
+        return false;
+    } else {
+    }
+    if (collection == "accounts" && _account_used(current.code)) {
+        return false;
+    } else {
+    }
+
+    define remaining = [];
+    for (record in _store.records) {
+        if (!(record.collection == collection && record.id == numeric_id)) {
+            push(remaining, record);
+        } else {
+        }
+    }
+    _store.records = remaining;
+    return _save();
+}
+
+func setup_defaults() {
+    if (!_ready()) {
+        return false;
+    } else {
+    }
+
+    define defaults = [
+        {
+            name: "accounts",
+            fields: [
+                {name: "code", type: "string", required: true, label: "Account code"},
+                {name: "name", type: "string", required: true, label: "Account name"},
+                {name: "type", type: "string", required: true, label: "Account type"},
+                {name: "currency", type: "string", label: "Currency"},
+                {name: "description", type: "string", label: "Description"}
+            ],
+            options: {strict: false, label: "Chart of accounts"}
+        },
+        {
+            name: "businesses",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Business or agency name"},
+                {name: "registration", type: "string", label: "Registration number"},
+                {name: "address", type: "string", label: "Address"},
+                {name: "contact", type: "string", label: "Contact"}
+            ],
+            options: {strict: false, label: "Businesses and agencies"}
+        },
+        {
+            name: "customers",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Name"},
+                {name: "phone", type: "string", label: "Phone"},
+                {name: "email", type: "string", label: "Email"},
+                {name: "notes", type: "string", label: "Notes"}
+            ],
+            options: {strict: false, label: "Customers"}
+        },
+        {
+            name: "suppliers",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Name"},
+                {name: "phone", type: "string", label: "Phone"},
+                {name: "email", type: "string", label: "Email"},
+                {name: "notes", type: "string", label: "Notes"}
+            ],
+            options: {strict: false, label: "Suppliers"}
+        },
+        {
+            name: "products",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Product name"},
+                {name: "sku", type: "string", label: "SKU"},
+                {name: "quantity", type: "number", label: "Quantity"},
+                {name: "unit_price", type: "number", label: "Unit price"}
+            ],
+            options: {strict: false, label: "Products and stock"}
+        },
+        {
+            name: "departments",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Department name"},
+                {name: "code", type: "string", label: "Department code"},
+                {name: "description", type: "string", label: "Description"}
+            ],
+            options: {strict: false, label: "Departments"}
+        },
+        {
+            name: "projects",
+            fields: [
+                {name: "name", type: "string", required: true, label: "Project name"},
+                {name: "code", type: "string", label: "Project code"},
+                {name: "budget", type: "number", label: "Budget"},
+                {name: "status", type: "string", label: "Status"}
+            ],
+            options: {strict: false, label: "Projects"}
+        }
+    ];
+
+    for (item in defaults) {
+        if (_collection_row(item.name) == null) {
+            if (!define_collection(item.name, item.fields, item.options)) {
+                return false;
+            } else {
+            }
+        } else {
+        }
+    }
+    return true;
+}
+
+func _find_account(code) {
+    define accounts = list_records("accounts", 5000, 0);
+    for (item in accounts) {
+        if (item.code == code) {
+            return item;
+        } else {
+        }
+    }
+    return null;
+}
+
+func _account_used(code) {
+    for (entry in _store.journal) {
+        if (entry.debit_account == code || entry.credit_account == code) {
+            return true;
+        } else {
+        }
+    }
+    return false;
+}
+
+func _valid_account_type(value) {
+    return value == "asset" || value == "liability" ||
+        value == "equity" || value == "income" || value == "expense";
+}
+
+func setup_chart() {
+    if (!_ready()) {
+        return false;
+    } else {
+    }
+    define chart = [
+        {code: "1000", name: "Cash", type: "asset", currency: _currency},
+        {code: "1100", name: "Accounts receivable", type: "asset", currency: _currency},
+        {code: "2000", name: "Accounts payable", type: "liability", currency: _currency},
+        {code: "3000", name: "Owner equity", type: "equity", currency: _currency},
+        {code: "4000", name: "Sales revenue", type: "income", currency: _currency},
+        {code: "5000", name: "Operating expenses", type: "expense", currency: _currency}
+    ];
+    for (item in chart) {
+        if (_find_account(item.code) == null) {
+            if (create_record("accounts", item) == null) {
+                return false;
+            } else {
+            }
+        } else {
+        }
+    }
+    return true;
+}
+
+func setup() {
+    if (!setup_defaults()) {
+        return false;
+    } else {
+    }
+    return setup_chart();
+}
+
+func journal_post(debit_account, credit_account, amount, metadata) {
+    if (!_ready() || type(debit_account) != "string" ||
+        type(credit_account) != "string" || debit_account == credit_account) {
+        return null;
+    } else {
+    }
+
+    define debit = _find_account(debit_account);
+    define credit = _find_account(credit_account);
+    if (debit == null || credit == null) {
+        print("account: journal references an unknown account code.");
+        return null;
+    } else {
+    }
+    if (!_valid_account_type(debit.type) || !_valid_account_type(credit.type)) {
+        print("account: account type must be asset, liability, equity, income or expense.");
+        return null;
+    } else {
+    }
+
+    if (metadata == null) {
+        metadata = {};
+    } else {
+    }
+    if (type(metadata) != "object") {
+        print("account: journal metadata must be an object.");
+        return null;
+    } else {
+    }
+
+    define entry_precision = _precision;
+    if (has(metadata, "precision") && metadata.precision != null) {
+        entry_precision = metadata.precision;
+    } else {
+    }
+    if (type(entry_precision) != "number" || entry_precision < 0 ||
+        entry_precision > 4 || _round_number(entry_precision) != entry_precision) {
+        return null;
+    } else {
+    }
+
+    define minor = _money_minor(amount, entry_precision);
+    if (minor == null || minor <= 0) {
+        print("account: journal amount or precision is invalid.");
+        return null;
+    } else {
+    }
+
+    define currency = _currency;
+    if (has(metadata, "currency") && metadata.currency != null) {
+        currency = str(metadata.currency);
+    } else {
+    }
+    if (has(debit, "currency") && debit.currency != null &&
+        debit.currency != currency) {
+        print("account: debit account currency does not match journal currency.");
+        return null;
+    } else {
+    }
+    if (has(credit, "currency") && credit.currency != null &&
+        credit.currency != currency) {
+        print("account: credit account currency does not match journal currency.");
+        return null;
+    } else {
+    }
+
+    define entry_date = "";
+    define memo = "";
+    define reference = "";
+    if (has(metadata, "date") && metadata.date != null) {
+        entry_date = str(metadata.date);
+    } else {
+    }
+    if (has(metadata, "memo") && metadata.memo != null) {
+        memo = str(metadata.memo);
+    } else {
+    }
+    if (has(metadata, "reference") && metadata.reference != null) {
+        reference = str(metadata.reference);
+    } else {
+    }
+
+    define id = _store.next_journal_id;
+    _store.next_journal_id = id + 1;
+    define entry = {
+        id: id,
+        date: entry_date,
+        debit_account: debit_account,
+        credit_account: credit_account,
+        amount_minor: minor,
+        amount: _money_amount(minor, entry_precision),
+        precision: entry_precision,
+        currency: currency,
+        memo: memo,
+        reference: reference,
+        metadata: clone(metadata)
+    };
+    push(_store.journal, entry);
+    if (!_save()) {
+        return null;
+    } else {
+        return {ok: true, id: id, debit_account: debit_account,
+            credit_account: credit_account, amount: entry.amount,
+            precision: entry_precision, amount_minor: minor,
+            currency: currency, memo: memo, reference: reference};
+    }
+}
+
+func post_income(cash_account, income_account, amount, metadata) {
+    return journal_post(cash_account, income_account, amount, metadata);
+}
+
+func post_expense(expense_account, cash_account, amount, metadata) {
+    return journal_post(expense_account, cash_account, amount, metadata);
+}
+
+func transfer(from_account, to_account, amount, metadata) {
+    return journal_post(to_account, from_account, amount, metadata);
+}
+
+func journal_list(limit, offset) {
+    if (!_ready()) {
+        return [];
+    } else {
+    }
+    if (limit == null || type(limit) != "number" || limit < 1) {
+        limit = 100;
+    } else {
+    }
+    if (limit > 5000) {
+        limit = 5000;
+    } else {
+    }
+    if (offset == null || type(offset) != "number" || offset < 0) {
+        offset = 0;
+    } else {
+    }
+
+    define output = [];
+    define skipped = 0;
+    for (entry in _store.journal) {
+        if (skipped >= offset && len(output) < limit) {
+            push(output, clone(entry));
+        } else {
+        }
+        skipped = skipped + 1;
+    }
+    return output;
+}
+
+func journals(limit, offset) {
+    return journal_list(limit, offset);
+}
+
+func journal_entries(limit, offset) {
+    return journal_list(limit, offset);
+}
+
+func account_balance(code, currency) {
+    if (!_ready()) {
+        return null;
+    } else {
+    }
+    define account = _find_account(code);
+    if (account == null) {
+        return null;
+    } else {
+    }
+    if (currency == null || type(currency) != "string") {
+        currency = _currency;
+    } else {
+    }
+
+    define debits = 0;
+    define credits = 0;
+    define balance_precision = _precision;
+    for (entry in _store.journal) {
+        if (entry.currency == currency &&
+            (entry.debit_account == code || entry.credit_account == code)) {
+            if (entry.precision > balance_precision) {
+                balance_precision = entry.precision;
+            } else {
+            }
+            define amount_value = _money_amount(entry.amount_minor, entry.precision);
+            if (entry.debit_account == code) {
+                debits = debits + amount_value;
+            } else {
+            }
+            if (entry.credit_account == code) {
+                credits = credits + amount_value;
+            } else {
+            }
+        } else {
+        }
+    }
+
+    define normal_type = account.type;
+    define balance_value = debits - credits;
+    if (normal_type == "liability" || normal_type == "equity" ||
+        normal_type == "income") {
+        balance_value = credits - debits;
+    } else {
+    }
+
+    return {
+        account: code,
+        name: account.name,
+        type: normal_type,
+        currency: currency,
+        debits: debits,
+        credits: credits,
+        balance: balance_value,
+        precision: balance_precision,
+        balance_minor: _round_number(balance_value * _scale_for(balance_precision))
+    };
+}
+
+func reverse_entry(id, memo) {
+    if (!_ready()) {
+        return null;
+    } else {
+    }
+    define numeric_id = num(id);
+    define original = null;
+    for (entry in _store.journal) {
+        if (entry.id == numeric_id) {
+            original = entry;
+        } else {
+        }
+    }
+    if (original == null) {
+        print("account: journal entry id was not found for reversal: " + str(id));
+        return null;
+    } else {
+    }
+
+    define reverse_memo = "Reversal of entry " + str(original.id);
+    if (memo != null && len(str(memo)) > 0) {
+        reverse_memo = str(memo);
+    } else {
+    }
+    return journal_post(
+        original.credit_account,
+        original.debit_account,
+        _money_amount(original.amount_minor, original.precision),
+        {
+            precision: original.precision,
+            currency: original.currency,
+            memo: reverse_memo,
+            reference: "REV-" + str(original.id),
+            reversal_of: original.id
+        }
+    );
+}
+
+func trial_balance(currency) {
+    if (currency == null || type(currency) != "string") {
+        currency = _currency;
+    } else {
+    }
+    define accounts = list_records("accounts", 5000, 0);
+    define output = [];
+    define debit_values = [];
+    define credit_values = [];
+    for (account in accounts) {
+        if (has(account, "code") && account.code != null) {
+            define balance = account_balance(account.code, currency);
+            if (balance != null) {
+                push(output, balance);
+                push(debit_values, balance.debits);
+                push(credit_values, balance.credits);
+            } else {
+            }
+        } else {
+        }
+    }
+    return {
+        currency: currency,
+        accounts: output,
+        total_debits: gs_compute.sum(debit_values),
+        total_credits: gs_compute.sum(credit_values)
+    };
+}
+
+func summary(currency) {
+    define trial = trial_balance(currency);
+    define income = 0;
+    define expenses = 0;
+    define assets = 0;
+    define liabilities = 0;
+    define equity = 0;
+    for (item in trial.accounts) {
+        if (item.type == "income") {
+            income = income + item.balance;
+        } else {
+        }
+        if (item.type == "expense") {
+            expenses = expenses + item.balance;
+        } else {
+        }
+        if (item.type == "asset") {
+            assets = assets + item.balance;
+        } else {
+        }
+        if (item.type == "liability") {
+            liabilities = liabilities + item.balance;
+        } else {
+        }
+        if (item.type == "equity") {
+            equity = equity + item.balance;
+        } else {
+        }
+    }
+    return {
+        currency: trial.currency,
+        account_count: len(trial.accounts),
+        total_debits: trial.total_debits,
+        total_credits: trial.total_credits,
+        assets: assets,
+        liabilities: liabilities,
+        equity: equity,
+        income: income,
+        expenses: expenses,
+        net_income: income - expenses
+    };
+}
+
+func compute_tax(amount, rate) {
+    return gs_compute.tax(amount, rate);
+}
+
+func compute_discount(amount, rate) {
+    return gs_compute.discount(amount, rate);
+}
+
+func compute_percent(amount, rate) {
+    return gs_compute.percent(amount, rate);
+}
+
+func compute_percent_change(before, after) {
+    return gs_compute.percent_change(before, after);
+}
+
+func is_close(left, right, absolute_tolerance, relative_tolerance) {
+    if (absolute_tolerance == null) {
+        absolute_tolerance = 0.0000001;
+    } else {
+    }
+    if (relative_tolerance == null) {
+        relative_tolerance = 0.0000001;
+    } else {
+    }
+    return gs_compute.is_close(left, right, absolute_tolerance, relative_tolerance);
+}
+
+func compute_loan_payment(principal, annual_rate, months) {
+    return gs_compute.loan_payment(principal, annual_rate, months);
+}
+
+func _page() {
+    define head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{{title}}</title><style>" +
+        "body{font-family:system-ui,sans-serif;margin:0;background:#f4f6f8;color:#17212b}header{background:#142b3b;color:#fff;padding:22px 5vw}main{max-width:1100px;margin:24px auto;padding:0 18px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}.panel{background:#fff;border:1px solid #dce3e8;border-radius:12px;padding:18px;margin-bottom:16px}h1{margin:0;font-size:24px}h2{font-size:18px;margin:0 0 14px}label{display:block;font-size:13px;font-weight:600;margin:10px 0 5px}input,select,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #cbd5dc;border-radius:7px;font:inherit}textarea{min-height:100px}button{border:0;border-radius:7px;background:#176b57;color:white;padding:10px 14px;font:inherit;cursor:pointer;margin-top:10px}button.secondary{background:#e6edf1;color:#20313d}table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left;padding:9px;border-bottom:1px solid #e5eaee;font-size:13px;vertical-align:top}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f6f8;padding:12px;border-radius:8px}#status{padding:10px 0;color:#176b57}small{color:#657580}" +
+        _css + "</style></head>";
+    define safe_head = server.render(head, {title: _title});
+    define body = "<body><header>" +
+        server.render("<h1>{{title}}</h1>", {title: _title}) +
+        "<div>Flexible records and double-entry bookkeeping</div></header><main>" +
+        "<div id=\"status\" role=\"status\">Ready</div>" +
+        "<div class=\"grid\">" +
+        "<section class=\"panel\"><h2>Collections</h2><label for=\"collection\">Choose a list</label><select id=\"collection\"></select><button id=\"reload\" class=\"secondary\">Refresh</button>" +
+        "<label for=\"newCollection\">New collection name</label><input id=\"newCollection\" placeholder=\"e.g. branches\">" +
+        "<label for=\"schema\">Fields as JSON array</label><textarea id=\"schema\">[{\"name\":\"name\",\"type\":\"string\",\"required\":true,\"label\":\"Name\"}]</textarea><button id=\"createCollection\">Create collection</button>" +
+        "<label for=\"fieldName\">Add a field to the selected collection</label><input id=\"fieldName\" placeholder=\"e.g. tax_id\">" +
+        "<label for=\"fieldType\">Field type</label><select id=\"fieldType\"><option value=\"string\">String</option><option value=\"number\">Number</option><option value=\"boolean\">Boolean</option><option value=\"array\">Array</option><option value=\"object\">Object</option></select>" +
+        "<label><input id=\"fieldRequired\" type=\"checkbox\"> Required field</label><button id=\"addField\">Add field</button></section>" +
+        "<section class=\"panel\"><h2>Add a record</h2><label for=\"record\">Record data as JSON</label><textarea id=\"record\">{\"name\":\"Example business\"}</textarea><button id=\"addRecord\">Save record</button><small>Fields are defined per collection. Non-strict collections may also store extra fields.</small></section>" +
+        "<section class=\"panel\"><h2>Post a journal entry</h2><label for=\"debit\">Debit account code</label><input id=\"debit\" placeholder=\"1000\">" +
+        "<label for=\"credit\">Credit account code</label><input id=\"credit\" placeholder=\"4000\">" +
+        "<label for=\"amount\">Amount</label><input id=\"amount\" type=\"number\" min=\"0\" step=\"any\">" +
+        "<label for=\"memo\">Memo</label><input id=\"memo\" placeholder=\"Sale, expense, transfer...\">" +
+        "<button id=\"postEntry\">Post balanced entry</button><small>Both account codes must exist in the accounts collection.</small></section>" +
+        "<section class=\"panel\"><h2>Accounting summary</h2><pre id=\"summary\">Loading...</pre><button id=\"loadSummary\" class=\"secondary\">Refresh summary</button></section>" +
+        "</div><section class=\"panel\"><h2>Records</h2><div id=\"records\">Choose a collection to view its records.</div></section>" +
+        "<section class=\"panel\"><h2>Journal</h2><div id=\"journal\">Loading...</div></section>" +
+        "<p><small>Use HTTPS and authentication before exposing this management interface to a network. This package does not implement jurisdiction-specific statutory compliance.</small></p>" +
+        "</main><script>" +
+        "const $=id=>document.getElementById(id);const statusBox=$('status');const say=t=>statusBox.textContent=t;" +
+        "async function api(path,method='GET',data=null){const options={method,headers:{'Content-Type':'application/json'}};if(data!==null)options.body=JSON.stringify(data);const response=await fetch(path,options);const value=await response.json();if(!response.ok||value===null||value.ok===false)throw new Error(value&&value.error?value.error:'Request failed');return value;}" +
+        "function showRecords(items){const target=$('records');if(!items.length){target.textContent='No records in this collection.';return;}const table=document.createElement('table');const head=document.createElement('tr');['ID','Record'].forEach(label=>{const th=document.createElement('th');th.textContent=label;head.appendChild(th);});const thead=document.createElement('thead');thead.appendChild(head);table.appendChild(thead);const body=document.createElement('tbody');items.forEach(item=>{const tr=document.createElement('tr');const id=document.createElement('td');id.textContent=item.id;const data=document.createElement('td');const pre=document.createElement('pre');pre.textContent=JSON.stringify(item,null,2);data.appendChild(pre);tr.appendChild(id);tr.appendChild(data);body.appendChild(tr);});table.appendChild(body);target.replaceChildren(table);}" +
+        "async function loadCollections(){const items=await api('/api/collections');const select=$('collection');const previous=select.value;select.replaceChildren();items.forEach(item=>{const option=document.createElement('option');option.value=item.name;option.textContent=item.name;select.appendChild(option);});if(previous)select.value=previous;if(select.value)await loadRecords();}" +
+        "async function loadRecords(){const name=$('collection').value;if(!name)return;const items=await api('/api/records?collection='+encodeURIComponent(name));showRecords(items);}" +
+        "async function loadJournal(){const items=await api('/api/journal');const target=$('journal');if(!items.length){target.textContent='No journal entries yet.';return;}const pre=document.createElement('pre');pre.textContent=JSON.stringify(items,null,2);target.replaceChildren(pre);}" +
+        "async function loadSummary(){const value=await api('/api/summary');$('summary').textContent=JSON.stringify(value,null,2);}" +
+        "async function refresh(){try{await loadCollections();await loadSummary();await loadJournal();say('Data refreshed.');}catch(error){say(error.message);}}" +
+        "$('reload').addEventListener('click',refresh);$('loadSummary').addEventListener('click',()=>loadSummary().catch(e=>say(e.message)));$('collection').addEventListener('change',()=>loadRecords().catch(e=>say(e.message)));" +
+        "$('createCollection').addEventListener('click',async()=>{try{const fields=JSON.parse($('schema').value);await api('/api/collections','POST',{name:$('newCollection').value,fields:fields,options:{strict:false}});await loadCollections();say('Collection created.');}catch(e){say(e.message);}});" +
+        "$('addField').addEventListener('click',async()=>{try{const name=$('fieldName').value;await api('/api/fields','POST',{collection:$('collection').value,field:{name:name,type:$('fieldType').value,required:$('fieldRequired').checked,label:name}});say('Field added.');}catch(e){say(e.message);}});" +
+        "$('addRecord').addEventListener('click',async()=>{try{const data=JSON.parse($('record').value);await api('/api/records','POST',{collection:$('collection').value,data:data});await loadRecords();say('Record saved.');}catch(e){say(e.message);}});" +
+        "$('postEntry').addEventListener('click',async()=>{try{await api('/api/journal','POST',{debit_account:$('debit').value,credit_account:$('credit').value,amount:Number($('amount').value),metadata:{memo:$('memo').value}});await loadSummary();await loadJournal();say('Journal entry posted.');}catch(e){say(e.message);}});refresh();" +
+        "</script></body></html>";
+    return safe_head + body;
+}
+
+func _route_home(req, res) {
+    res.status(200);
+    res.html(_page());
+}
+
+func _route_info(req, res) {
+    res.status(200);
+    res.json(module_info());
+}
+
+func _route_collections(req, res) {
+    if (!_ready()) {
+        res.status(500);
+        res.json({ok: false, error: "JSON storage is not available"});
+    } else {
+        setup_defaults();
+        res.json(list_collections());
+    }
+}
+
+func _route_create_collection(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "name")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected name, fields and optional options"});
+    } else {
+        define fields = body.fields;
+        define options = body.options;
+        if (!define_collection(body.name, fields, options)) {
+            res.status(400);
+            res.json({ok: false, error: "Collection could not be created"});
+        } else {
+            res.status(201);
+            res.json({ok: true, name: body.name});
+        }
+    }
+}
+
+func _route_add_field(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "collection") || !has(body, "field")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected collection and field"});
+    } else {
+        if (add_field(body.collection, body.field)) {
+            res.status(201);
+            res.json({ok: true});
+        } else {
+            res.status(400);
+            res.json({ok: false, error: "Field could not be added"});
+        }
+    }
+}
+
+func _route_records(req, res) {
+    if (req.query == null || !has(req.query, "collection")) {
+        res.status(400);
+        res.json({ok: false, error: "A collection query parameter is required"});
+    } else {
+        res.status(200);
+        res.json(list_records(req.query.collection, 500, 0));
+    }
+}
+
+func _route_create_record(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "collection") || !has(body, "data")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected collection and data"});
+    } else {
+        define result = create_record(body.collection, body.data);
+        if (result == null) {
+            res.status(400);
+            res.json({ok: false, error: "Record was not saved; check the collection schema"});
+        } else {
+            res.status(201);
+            res.json(result);
+        }
+    }
+}
+
+func _route_update_record(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "collection") ||
+        !has(body, "id") || !has(body, "data")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected collection, id and data"});
+    } else {
+        define result = update_record(body.collection, body.id, body.data);
+        if (result == null) {
+            res.status(404);
+            res.json({ok: false, error: "Record was not updated"});
+        } else {
+            res.status(200);
+            res.json({ok: true, record: result});
+        }
+    }
+}
+
+func _route_delete_record(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "collection") || !has(body, "id")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected collection and id"});
+    } else {
+        if (delete_record(body.collection, body.id)) {
+            res.status(200);
+            res.json({ok: true});
+        } else {
+            res.status(404);
+            res.json({ok: false, error: "Record was not deleted"});
+        }
+    }
+}
+
+func _route_journal(req, res) {
+    if (!_ready()) {
+        res.status(500);
+        res.json({ok: false, error: "JSON storage is not available"});
+    } else {
+        res.status(200);
+        res.json(journal_list(500, 0));
+    }
+}
+
+func _route_post_journal(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "debit_account") ||
+        !has(body, "credit_account") || !has(body, "amount")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected debit_account, credit_account and amount"});
+    } else {
+        define result = journal_post(
+            body.debit_account,
+            body.credit_account,
+            body.amount,
+            body.metadata
+        );
+        if (result == null) {
+            res.status(400);
+            res.json({ok: false, error: "Entry rejected; check account codes, currency and amount"});
+        } else {
+            res.status(201);
+            res.json(result);
+        }
+    }
+}
+
+func _route_summary(req, res) {
+    res.status(200);
+    res.json(summary(null));
+}
+
+func _route_reverse(req, res) {
+    define body = gs_json.parse(req.body);
+    if (body == null || !has(body, "id")) {
+        res.status(400);
+        res.json({ok: false, error: "Expected journal entry id"});
+    } else {
+        define result = reverse_entry(body.id, body.memo);
+        if (result == null) {
+            res.status(400);
+            res.json({ok: false, error: "Entry could not be reversed"});
+        } else {
+            res.status(201);
+            res.json(result);
+        }
+    }
+}
+
+
+func serve(root, port, options) {
+    if (root == null || type(root) != "string") {
+        root = ".";
+    } else {
+    }
+    if (port == null || type(port) != "number") {
+        port = 8080;
+    } else {
+    }
+    if (options == null) {
+        options = {};
+    } else {
+    }
+
+    if (!configure(options)) {
+        print("account: invalid server or accounting configuration");
+        return false;
+    } else {
+    }
+    if (!_ready()) {
+        return false;
+    } else {
+    }
+
+    server.clear_routes();
+    define server_options = clone(options);
+    if (!has(server_options, "host")) {
+        server_options.host = "127.0.0.1";
+    } else {
+    }
+    if (!has(server_options, "static")) {
+        server_options.static = false;
+    } else {
+    }
+    # JSON document storage is single-writer; keep the optional server to one worker.
+    server_options.workers = 1;
+
+    server.get("/", _route_home);
+    server.get("/api/info", _route_info);
+    server.get("/api/collections", _route_collections);
+    server.post("/api/collections", _route_create_collection);
+    server.post("/api/fields", _route_add_field);
+    server.get("/api/records", _route_records);
+    server.post("/api/records", _route_create_record);
+    server.put("/api/records", _route_update_record);
+    server.delete("/api/records", _route_delete_record);
+    server.get("/api/journal", _route_journal);
+    server.post("/api/journal", _route_post_journal);
+    server.post("/api/journal/reverse", _route_reverse);
+    server.get("/api/summary", _route_summary);
+
+    return server.serve(root, port, server_options);
+}
+
+func module_info() {
+    return {
+        name: "account",
+        version: version,
+        status: "ready",
+        storage: "JSON file via filesystem and gs_json",
+        storage_concurrency: "single writer; one server worker per data file",
+        data_file: _file_path,
+        money_storage: "integer minor units",
+        features: [
+            "JSON file persistence without a database server",
+            "configurable collections and custom fields",
+            "field labels, types, required flags, defaults and strict schemas",
+            "create, read, update, delete, filter and list business records",
+            "business, customer, supplier, product, department and project starter lists",
+            "optional starter chart of accounts via setup_chart() or setup()",
+            "double-entry journal posting",
+            "income, expense and transfer helpers",
+            "append-only journal with reversal entries",
+            "account balances and trial balance",
+            "tolerance-aware numeric comparisons and financial calculations",
+            "terminal-first API",
+            "optional HTML management server",
+            "custom title, CSS, JSON file path, currency and precision"
+        ]
+    };
+}

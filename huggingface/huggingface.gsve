@@ -1,0 +1,934 @@
+# Hugging Face Hub client for greenServeFE.
+# Package: huggingface
+# Import: import huggingface;
+#
+# Uses native greenServeFE modules. curl is used for binary transfers because
+# server.request() exposes HTTP bodies as strings.
+
+import server;
+import filesystem;
+import system;
+import gs_json;
+
+define version = "1.0.1";
+define client_id = "26be6b09-91c5-47da-9861-d2d2bb7a7e36";
+define home_dir = system.env_get("HOME");
+
+if (home_dir == null) {
+    home_dir = ".";
+} else {
+}
+
+define cache_dir = home_dir + "/.cache/huggingface";
+define token_path = cache_dir + "/token";
+define curl_config_path = cache_dir + "/curl.conf";
+define hub_base = "https://huggingface.co";
+define viewer_base = "https://datasets-server.huggingface.co";
+
+func _plural(repo_type) {
+    if (repo_type == "dataset") {
+        return "datasets";
+    } else {
+    }
+    if (repo_type == "model") {
+        return "models";
+    } else {
+    }
+    if (repo_type == "space") {
+        return "spaces";
+    } else {
+    }
+    return null;
+}
+
+func _token() {
+    define value = filesystem.read_text(token_path);
+    if (value == null || len(value) == 0) {
+        return null;
+    } else {
+    }
+    return value;
+}
+
+func token_load() {
+    return _token();
+}
+
+func token_exists() {
+    define value = _token();
+    if (value == null) {
+        return false;
+    } else {
+        return true;
+    }
+}
+
+func token_save(value) {
+    if (value == null || len(value) == 0) {
+        print("Hugging Face token is empty.");
+        return false;
+    } else {
+    }
+    filesystem.mkdirs(cache_dir, 448);
+    filesystem.chmod(cache_dir, 448);
+    define ok = filesystem.write_text(token_path, value);
+    if (ok) {
+        filesystem.chmod(token_path, 384);
+        print("Hugging Face token saved.");
+        return true;
+    } else {
+        print("Could not save the Hugging Face token.");
+        return false;
+    }
+}
+
+func token_clear() {
+    define ok = filesystem.write_text(token_path, "");
+    if (ok) {
+        filesystem.chmod(token_path, 384);
+        print("Local Hugging Face token cleared.");
+        return true;
+    } else {
+        return false;
+    }
+}
+
+func _headers(token, content_type) {
+    define h = {
+        "Accept": "application/json",
+        "User-Agent": "greenServeFE-huggingface/" + version
+    };
+    if (token != null && len(token) > 0) {
+        h["Authorization"] = "Bearer " + token;
+    } else {
+    }
+    if (content_type != null && len(content_type) > 0) {
+        h["Content-Type"] = content_type;
+    } else {
+    }
+    return h;
+}
+
+func _http(method, url, body, token, content_type) {
+    return server.request(method, url, body, _headers(token, content_type));
+}
+
+func _decode(response) {
+    if (response == null) {
+        return null;
+    } else {
+    }
+    if (response.status >= 200 && response.status < 300) {
+        define parsed = gs_json.parse(response.body);
+        if (parsed != null) {
+            return parsed;
+        } else {
+            return response.body;
+        }
+    } else {
+        print("Hugging Face HTTP error: " + str(response.status));
+        if (response.body != null && len(response.body) > 0) {
+            print(response.body);
+        } else {
+        }
+        return null;
+    }
+}
+
+func api_request(method, url, body) {
+    define content_type = null;
+    if (body != null) {
+        content_type = "application/json";
+    } else {
+    }
+    return _http(method, url, body, _token(), content_type);
+}
+
+func api_get(url) {
+    return _decode(_http("GET", url, null, _token(), null));
+}
+
+func api_post(url, payload) {
+    return _decode(_http("POST", url, gs_json.stringify(payload), _token(), "application/json"));
+}
+
+func api_put(url, payload) {
+    return _decode(_http("PUT", url, gs_json.stringify(payload), _token(), "application/json"));
+}
+
+func api_delete(url) {
+    return _decode(_http("DELETE", url, null, _token(), null));
+}
+
+func auth_device() {
+    define form_headers = _headers(null, "application/x-www-form-urlencoded");
+    define device_response = server.request(
+        "POST",
+        hub_base + "/oauth/device",
+        "client_id=" + server.url_encode(client_id),
+        form_headers
+    );
+
+    if (device_response == null) {
+        print("No response from Hugging Face while starting device authorization.");
+        return false;
+    } else {
+    }
+
+    if (device_response.status < 200 || device_response.status >= 300) {
+        print("Could not start Hugging Face device authorization.");
+        print(device_response.body);
+        return false;
+    } else {
+    }
+
+    define device = gs_json.parse(device_response.body);
+    if (device == null || device.device_code == null) {
+        print("Invalid device authorization response.");
+        return false;
+    } else {
+    }
+
+    define device_code = device.device_code;
+    define user_code = device.user_code;
+    define verify_url = device.verification_uri_complete;
+
+    if (verify_url == null) {
+        verify_url = device.verification_uri;
+    } else {
+    }
+
+    define interval = device.interval;
+    define expires_in = device.expires_in;
+    if (interval == null || interval < 1) {
+        interval = 5;
+    } else {
+    }
+    if (expires_in == null || expires_in < 1) {
+        expires_in = 900;
+    } else {
+    }
+
+    print("");
+    print("Open this URL:");
+    print(verify_url);
+    print("Enter this code:");
+    print(user_code);
+    print("");
+    print("Waiting for authorization...");
+
+    define elapsed = 0;
+    define wait_time = interval;
+
+    while (elapsed < expires_in) {
+        system.sleep(wait_time);
+        elapsed = elapsed + wait_time;
+
+        define token_body =
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code" +
+            "&device_code=" + server.url_encode(device_code) +
+            "&client_id=" + server.url_encode(client_id);
+
+        define token_response = server.request(
+            "POST",
+            hub_base + "/oauth/token",
+            token_body,
+            form_headers
+        );
+
+        if (token_response == null) {
+            print("No response from Hugging Face while checking device authorization.");
+            continue;
+        } else {
+        }
+
+        define token_data = gs_json.parse(token_response.body);
+
+        if (token_data != null && token_data.access_token != null) {
+            return token_save(token_data.access_token);
+        } else {
+        }
+
+        if (token_data != null && token_data.error == "authorization_pending") {
+            print("Waiting for approval...");
+        } else {
+        }
+
+        if (token_data != null && token_data.error == "slow_down") {
+            wait_time = wait_time + 5;
+        } else {
+        }
+
+        if (token_data != null && token_data.error == "access_denied") {
+            print("Authorization was denied.");
+            return false;
+        } else {
+        }
+
+        if (token_data != null && token_data.error == "expired_token") {
+            print("The device code expired. Please run auth_device() again.");
+            return false;
+        } else {
+        }
+
+        if (token_data != null && token_data.error != null &&
+            token_data.error != "authorization_pending" &&
+            token_data.error != "slow_down") {
+            print("OAuth error: " + token_data.error);
+            return false;
+        } else {
+        }
+    }
+
+    print("Hugging Face device authorization timed out.");
+    return false;
+}
+
+func auth_status() {
+    define token = _token();
+    if (token == null) {
+        print("Not authenticated.");
+        return false;
+    } else {
+    }
+    define response = _http("GET", hub_base + "/api/whoami-v2", null, token, null);
+    if (response.status >= 200 && response.status < 300) {
+        print("Authenticated with Hugging Face.");
+        return true;
+    } else {
+        print("Hugging Face authentication check failed: " + str(response.status));
+        return false;
+    }
+}
+
+func whoami() {
+    return api_get(hub_base + "/api/whoami-v2");
+}
+
+func user_info(username) {
+    return api_get(hub_base + "/api/users/" + server.url_encode(username));
+}
+
+func _repo_api(repo_type, repo_id) {
+    define plural = _plural(repo_type);
+    if (plural == null) {
+        return null;
+    } else {
+    }
+    return hub_base + "/api/" + plural + "/" + repo_id;
+}
+
+func repo_info(repo_type, repo_id) {
+    define base = _repo_api(repo_type, repo_id);
+    if (base == null) {
+        return null;
+    } else {
+    }
+    return api_get(base);
+}
+
+func model_info(repo_id) {
+    return repo_info("model", repo_id);
+}
+
+func dataset_info(repo_id) {
+    return repo_info("dataset", repo_id);
+}
+
+func space_info(repo_id) {
+    return repo_info("space", repo_id);
+}
+
+func repo_create(repo_type, repo_id, private_repo) {
+    if (_plural(repo_type) == null) {
+        print("repo_type must be model, dataset, or space.");
+        return null;
+    } else {
+    }
+    define payload = {
+        "type": repo_type,
+        "name": repo_id,
+        "private": private_repo
+    };
+    return api_post(hub_base + "/api/repos/create", payload);
+}
+
+func model_create(repo_id, private_repo) {
+    return repo_create("model", repo_id, private_repo);
+}
+
+func dataset_create(repo_id, private_repo) {
+    return repo_create("dataset", repo_id, private_repo);
+}
+
+func space_create(repo_id, private_repo) {
+    return repo_create("space", repo_id, private_repo);
+}
+
+func repo_delete(repo_type, repo_id) {
+    define payload = {
+        "type": repo_type,
+        "name": repo_id
+    };
+    return _decode(_http(
+        "DELETE",
+        hub_base + "/api/repos/delete",
+        gs_json.stringify(payload),
+        _token(),
+        "application/json"
+    ));
+}
+
+func model_search(query, limit) {
+    return api_get(hub_base + "/api/models?search=" + server.url_encode(query) + "&limit=" + str(limit));
+}
+
+func dataset_search(query, limit) {
+    return api_get(hub_base + "/api/datasets?search=" + server.url_encode(query) + "&limit=" + str(limit));
+}
+
+func space_search(query, limit) {
+    return api_get(hub_base + "/api/spaces?search=" + server.url_encode(query) + "&limit=" + str(limit));
+}
+
+func repo_files(repo_type, repo_id, revision, recursive) {
+    define base = _repo_api(repo_type, repo_id);
+    if (base == null) {
+        return null;
+    } else {
+    }
+    define recursive_value = "false";
+    if (recursive) {
+        recursive_value = "true";
+    } else {
+    }
+    return api_get(base + "/tree/" + server.url_encode(revision) + "?recursive=" + recursive_value + "&expand=true");
+}
+
+func model_files(repo_id, revision) {
+    return repo_files("model", repo_id, revision, true);
+}
+
+func dataset_files(repo_id, revision) {
+    return repo_files("dataset", repo_id, revision, true);
+}
+
+func space_files(repo_id, revision) {
+    return repo_files("space", repo_id, revision, true);
+}
+
+func repo_refs(repo_type, repo_id) {
+    define base = _repo_api(repo_type, repo_id);
+    if (base == null) {
+        return null;
+    } else {
+    }
+    return api_get(base + "/refs");
+}
+
+func repo_commits(repo_type, repo_id, revision) {
+    define plural = _plural(repo_type);
+    if (plural == null) {
+        return null;
+    } else {
+    }
+    return api_get(hub_base + "/api/" + plural + "/" + repo_id + "/commits/" + server.url_encode(revision));
+}
+
+func _encode_path(path) {
+    define output = "";
+    define segment = "";
+    for (character in path) {
+        if (character == "/") {
+            output = output + server.url_encode(segment) + "/";
+            segment = "";
+        } else {
+            segment = segment + character;
+        }
+    }
+    return output + server.url_encode(segment);
+}
+
+func repo_download_url(repo_type, repo_id, revision, remote_path) {
+    define plural = _plural(repo_type);
+    if (plural == null) {
+        return null;
+    } else {
+    }
+    return hub_base + "/" + plural + "/" + repo_id + "/resolve/" +
+        server.url_encode(revision) + "/" + _encode_path(remote_path);
+}
+
+func _curl_config(token) {
+    filesystem.mkdirs(cache_dir, 448);
+    filesystem.chmod(cache_dir, 448);
+    define content = "";
+    if (token != null && len(token) > 0) {
+        content = "header = \"Authorization: Bearer " + token + "\"\n";
+    } else {
+    }
+    define ok = filesystem.write_text(curl_config_path, content);
+    if (ok) {
+        filesystem.chmod(curl_config_path, 384);
+        return true;
+    } else {
+        return false;
+    }
+}
+
+func _curl_cleanup() {
+    system.remove(curl_config_path);
+}
+
+func repo_download(repo_type, repo_id, revision, remote_path, local_path) {
+    define url = repo_download_url(repo_type, repo_id, revision, remote_path);
+    if (url == null) {
+        print("Invalid repository type.");
+        return false;
+    } else {
+    }
+
+    define token = _token();
+    if (!_curl_config(token)) {
+        print("Could not create a temporary curl authentication file.");
+        return false;
+    } else {
+    }
+
+    define args = ["curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error", "--output", local_path];
+    if (token != null) {
+        push(args, "--config");
+        push(args, curl_config_path);
+    } else {
+    }
+    push(args, url);
+
+    define result = system.run(args);
+    _curl_cleanup();
+
+    if (result != null && result.exit_code == 0) {
+        print("Downloaded " + repo_id + "/" + remote_path);
+        return true;
+    } else {
+        print("Repository file download failed.");
+        return false;
+    }
+}
+
+func model_download(repo_id, revision, remote_path, local_path) {
+    return repo_download("model", repo_id, revision, remote_path, local_path);
+}
+
+func dataset_download(repo_id, revision, remote_path, local_path) {
+    return repo_download("dataset", repo_id, revision, remote_path, local_path);
+}
+
+func space_download(repo_id, revision, remote_path, local_path) {
+    return repo_download("space", repo_id, revision, remote_path, local_path);
+}
+
+func repo_read_response(repo_type, repo_id, revision, remote_path) {
+    define url = repo_download_url(repo_type, repo_id, revision, remote_path);
+    if (url == null) {
+        return null;
+    } else {
+    }
+    return _http("GET", url, null, _token(), null);
+}
+
+func repo_read_text(repo_type, repo_id, revision, remote_path) {
+    define response = repo_read_response(repo_type, repo_id, revision, remote_path);
+    if (response == null) {
+        print("File read failed: no HTTP response.");
+        return null;
+    } else {
+    }
+    if (response.status >= 200 && response.status < 300) {
+        return response.body;
+    } else {
+        print("File read failed: HTTP " + str(response.status));
+        if (response.body != null && len(response.body) > 0) {
+            print(response.body);
+        } else {
+        }
+        return null;
+    }
+}
+
+# Parse a JSON file without imposing a fixed record schema.
+func repo_read_json(repo_type, repo_id, revision, remote_path) {
+    define content = repo_read_text(repo_type, repo_id, revision, remote_path);
+    if (content == null || !gs_json.valid(content)) {
+        print("The repository file is not valid JSON.");
+        return null;
+    } else {
+    }
+    return gs_json.parse(content);
+}
+
+# Parse JSONL one physical line at a time. Each object keeps its own keys and types.
+# Invalid non-empty lines are reported with their original 1-based line number.
+func repo_read_jsonl(repo_type, repo_id, revision, remote_path) {
+    define content = repo_read_text(repo_type, repo_id, revision, remote_path);
+    if (content == null) {
+        return null;
+    } else {
+    }
+
+    define rows = [];
+    define errors = [];
+    define line = "";
+    define line_number = 1;
+    define line_count = 0;
+
+    for (character in content) {
+        if (character == "\n") {
+            line_count = line_count + 1;
+            if (len(line) > 0) {
+                if (gs_json.valid(line)) {
+                    push(rows, gs_json.parse(line));
+                } else {
+                    push(errors, {
+                        "line": line_number,
+                        "error": "Invalid JSON"
+                    });
+                }
+            } else {
+            }
+            line = "";
+            line_number = line_number + 1;
+        } else {
+            if (character != "\r") {
+                line = line + character;
+            } else {
+            }
+        }
+    }
+
+    if (len(line) > 0) {
+        line_count = line_count + 1;
+        if (gs_json.valid(line)) {
+            push(rows, gs_json.parse(line));
+        } else {
+            push(errors, {
+                "line": line_number,
+                "error": "Invalid JSON"
+            });
+        }
+    } else {
+    }
+
+    return {
+        "rows": rows,
+        "errors": errors,
+        "line_count": line_count,
+        "valid": len(errors) == 0
+    };
+}
+
+# Return the union of object keys across heterogeneous JSONL records.
+# No records are rewritten and no common Arrow/table schema is imposed.
+func jsonl_field_names(parsed_jsonl) {
+    if (parsed_jsonl == null || parsed_jsonl.rows == null) {
+        return [];
+    } else {
+    }
+
+    define fields = [];
+    for (record in parsed_jsonl.rows) {
+        if (type(record) == "object") {
+            define record_fields = gs_json.keys(record);
+            for (field in record_fields) {
+                if (!contains(fields, field)) {
+                    push(fields, field);
+                } else {
+                }
+            }
+        } else {
+        }
+    }
+    return fields;
+}
+
+func dataset_jsonl_field_names(repo_id, revision, remote_path) {
+    define parsed = dataset_read_jsonl(repo_id, revision, remote_path);
+    return jsonl_field_names(parsed);
+}
+
+func model_read_json(repo_id, revision, remote_path) {
+    return repo_read_json("model", repo_id, revision, remote_path);
+}
+
+func dataset_read_json(repo_id, revision, remote_path) {
+    return repo_read_json("dataset", repo_id, revision, remote_path);
+}
+
+func space_read_json(repo_id, revision, remote_path) {
+    return repo_read_json("space", repo_id, revision, remote_path);
+}
+
+func model_read_jsonl(repo_id, revision, remote_path) {
+    return repo_read_jsonl("model", repo_id, revision, remote_path);
+}
+
+func dataset_read_jsonl(repo_id, revision, remote_path) {
+    return repo_read_jsonl("dataset", repo_id, revision, remote_path);
+}
+
+func space_read_jsonl(repo_id, revision, remote_path) {
+    return repo_read_jsonl("space", repo_id, revision, remote_path);
+}
+
+func model_read_text(repo_id, revision, remote_path) {
+    return repo_read_text("model", repo_id, revision, remote_path);
+}
+
+func dataset_read_text(repo_id, revision, remote_path) {
+    return repo_read_text("dataset", repo_id, revision, remote_path);
+}
+
+func space_read_text(repo_id, revision, remote_path) {
+    return repo_read_text("space", repo_id, revision, remote_path);
+}
+
+func _repo_upload_url(repo_type, repo_id, revision, remote_path) {
+    define plural = _plural(repo_type);
+    if (plural == null) {
+        return null;
+    } else {
+    }
+    return hub_base + "/api/" + plural + "/" + repo_id + "/upload/" +
+        _encode_path(remote_path) + "?revision=" + server.url_encode(revision);
+}
+
+func repo_upload_text(repo_type, repo_id, revision, remote_path, content, commit_message) {
+    define token = _token();
+    if (token == null) {
+        print("Authenticate before uploading.");
+        return null;
+    } else {
+    }
+    define url = _repo_upload_url(repo_type, repo_id, revision, remote_path);
+    if (url == null) {
+        return null;
+    } else {
+    }
+    define headers = _headers(token, "application/octet-stream");
+    headers["X-Repo-Commit-Message"] = commit_message;
+    return _decode(server.request("POST", url, content, headers));
+}
+
+func repo_upload_file(repo_type, repo_id, revision, remote_path, local_path, commit_message) {
+    define token = _token();
+    if (token == null) {
+        print("Authenticate before uploading.");
+        return false;
+    } else {
+    }
+    define url = _repo_upload_url(repo_type, repo_id, revision, remote_path);
+    if (url == null) {
+        return false;
+    } else {
+    }
+    if (!_curl_config(token)) {
+        return false;
+    } else {
+    }
+
+    define args = [
+        "curl", "--fail", "--location", "--retry", "3",
+        "--silent", "--show-error", "--request", "POST",
+        "--config", curl_config_path,
+        "--header", "Content-Type: application/octet-stream",
+        "--header", "X-Repo-Commit-Message: " + commit_message,
+        "--data-binary", "@" + local_path,
+        url
+    ];
+    define result = system.run(args);
+    _curl_cleanup();
+
+    if (result != null && result.exit_code == 0) {
+        print("Uploaded " + remote_path);
+        return true;
+    } else {
+        print("Repository file upload failed.");
+        return false;
+    }
+}
+
+func model_upload_text(repo_id, revision, remote_path, content, commit_message) {
+    return repo_upload_text("model", repo_id, revision, remote_path, content, commit_message);
+}
+
+func dataset_upload_text(repo_id, revision, remote_path, content, commit_message) {
+    return repo_upload_text("dataset", repo_id, revision, remote_path, content, commit_message);
+}
+
+func model_upload_file(repo_id, revision, remote_path, local_path, commit_message) {
+    return repo_upload_file("model", repo_id, revision, remote_path, local_path, commit_message);
+}
+
+func dataset_upload_file(repo_id, revision, remote_path, local_path, commit_message) {
+    return repo_upload_file("dataset", repo_id, revision, remote_path, local_path, commit_message);
+}
+
+func space_upload_text(repo_id, revision, remote_path, content, commit_message) {
+    return repo_upload_text("space", repo_id, revision, remote_path, content, commit_message);
+}
+
+func space_upload_file(repo_id, revision, remote_path, local_path, commit_message) {
+    return repo_upload_file("space", repo_id, revision, remote_path, local_path, commit_message);
+}
+
+func repo_delete_file(repo_type, repo_id, revision, remote_path, commit_message) {
+    define token = _token();
+    if (token == null) {
+        print("Authenticate before deleting repository files.");
+        return null;
+    } else {
+    }
+    define plural = _plural(repo_type);
+    if (plural == null) {
+        return null;
+    } else {
+    }
+
+    define operations = [{"key": "delete", "path": remote_path}];
+    define operations_json = gs_json.stringify(operations);
+    if (!_curl_config(token)) {
+        return null;
+    } else {
+    }
+
+    define url = hub_base + "/api/" + plural + "/" + repo_id +
+        "/commit/" + server.url_encode(revision);
+    define args = [
+        "curl", "--fail", "--location", "--retry", "3",
+        "--silent", "--show-error", "--request", "POST",
+        "--config", curl_config_path,
+        "--form-string", "operations=" + operations_json,
+        "--form-string", "commit_message=" + commit_message,
+        url
+    ];
+    define result = system.run(args);
+    _curl_cleanup();
+
+    if (result != null && result.exit_code == 0) {
+        print("Deleted " + remote_path);
+        return true;
+    } else {
+        print("Repository file deletion failed.");
+        return false;
+    }
+}
+
+func model_delete_file(repo_id, revision, remote_path, commit_message) {
+    return repo_delete_file("model", repo_id, revision, remote_path, commit_message);
+}
+
+func space_delete_file(repo_id, revision, remote_path, commit_message) {
+    return repo_delete_file("space", repo_id, revision, remote_path, commit_message);
+}
+
+func dataset_delete_file(repo_id, revision, remote_path, commit_message) {
+    return repo_delete_file("dataset", repo_id, revision, remote_path, commit_message);
+}
+
+func dataset_splits(repo_id) {
+    return api_get(viewer_base + "/splits?dataset=" + server.url_encode(repo_id));
+}
+
+func dataset_configs(repo_id) {
+    return dataset_splits(repo_id);
+}
+
+func dataset_rows(repo_id, config, split, offset, row_count) {
+    return api_get(
+        viewer_base + "/rows?dataset=" + server.url_encode(repo_id) +
+        "&config=" + server.url_encode(config) +
+        "&split=" + server.url_encode(split) +
+        "&offset=" + str(offset) +
+        "&length=" + str(row_count)
+    );
+}
+
+func dataset_first_rows(repo_id, config, split, row_count) {
+    return dataset_rows(repo_id, config, split, 0, row_count);
+}
+
+func dataset_parquet(repo_id) {
+    return api_get(viewer_base + "/parquet?dataset=" + server.url_encode(repo_id));
+}
+
+func dataset_size(repo_id) {
+    return api_get(viewer_base + "/size?dataset=" + server.url_encode(repo_id));
+}
+
+func model_inference(model_id, payload) {
+    define token = _token();
+    define headers = _headers(token, "application/json");
+    return _decode(server.request(
+        "POST",
+        "https://router.huggingface.co/hf-inference/models/" + model_id,
+        gs_json.stringify(payload),
+        headers
+    ));
+}
+
+func model_chat_completion(model_id, messages, max_tokens) {
+    define token = _token();
+    define headers = _headers(token, "application/json");
+    define payload = {
+        "model": model_id,
+        "messages": messages,
+        "max_tokens": max_tokens
+    };
+    return _decode(server.request(
+        "POST",
+        "https://router.huggingface.co/v1/chat/completions",
+        gs_json.stringify(payload),
+        headers
+    ));
+}
+
+func repo_url(repo_type, repo_id) {
+    if (repo_type == "model") {
+        return hub_base + "/" + repo_id;
+    } else {
+    }
+    if (repo_type == "dataset") {
+        return hub_base + "/datasets/" + repo_id;
+    } else {
+    }
+    if (repo_type == "space") {
+        return hub_base + "/spaces/" + repo_id;
+    } else {
+    }
+    return null;
+}
+
+func module_info() {
+    return {
+        "name": "huggingface",
+        "version": version,
+        "status": "ready",
+        "features": [
+            "OAuth device authentication and token storage",
+            "user information",
+            "model, dataset and Space search",
+            "repository metadata and creation",
+            "repository deletion",
+            "repository file listing",
+            "revision and commit listing",
+            "binary model, dataset and Space downloads",
+            "direct repository text and raw HTTP response reads",
+            "JSON and schema-preserving line-by-line JSONL parsing",
+            "model, dataset and Space JSON/JSONL convenience readers",
+            "text and binary file uploads for models, datasets and Spaces",
+            "commit-based file deletion",
+            "dataset viewer rows, splits, parquet and size",
+            "Inference Providers model inference",
+            "OpenAI-compatible chat completions"
+        ]
+    };
+}

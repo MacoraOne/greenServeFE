@@ -7,6 +7,40 @@
 
 static const GSNativeAPI *api;
 
+/* Module-owned temporary allocations use the VM allocator when its complete
+ * optional memory extension is present; libc remains the compatibility fallback. */
+static int module_memory_ready(void) {
+    return api && api->memory.abi_version == GSFE_MEMORY_API_VERSION &&
+        api->memory.struct_size >= offsetof(GSMemoryAPI, deallocate) + sizeof(api->memory.deallocate) &&
+        api->memory.allocate && api->memory.reallocate && api->memory.deallocate;
+}
+static void *module_alloc(size_t size) {
+    return module_memory_ready() ? api->memory.allocate(size) : malloc(size);
+}
+static void *module_realloc(void *ptr, size_t size) {
+    return module_memory_ready() ? api->memory.reallocate(ptr, size) : realloc(ptr, size);
+}
+static void module_free(void *ptr) {
+    if (!ptr) return;
+    if (module_memory_ready()) api->memory.deallocate(ptr);
+    else free(ptr);
+}
+static void *module_calloc(size_t count, size_t size) {
+    if (size && count > SIZE_MAX / size) return NULL;
+    size_t bytes = count * size;
+    void *ptr = module_alloc(bytes);
+    if (ptr) memset(ptr, 0, bytes);
+    return ptr;
+}
+static char *module_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *copy = module_alloc(n);
+    if (copy) memcpy(copy, s, n);
+    return copy;
+}
+
+
 typedef struct { char *data; size_t length, capacity; } CBuffer;
 
 static int reserve(CBuffer *b, size_t extra)
@@ -19,7 +53,7 @@ static int reserve(CBuffer *b, size_t extra)
         if (cap > (size_t)-1 / 2) { cap = need; break; }
         cap *= 2;
     }
-    char *p = realloc(b->data, cap);
+    char *p = module_realloc(b->data, cap);
     if (!p) return 0;
     b->data = p; b->capacity = cap;
     if (!b->length) b->data[0] = 0;
@@ -43,7 +77,7 @@ static int append(CBuffer *b, const char *s)
 
 static void clear(CBuffer *b)
 {
-    free(b->data); memset(b, 0, sizeof(*b));
+    module_free(b->data); memset(b, 0, sizeof(*b));
 }
 
 static int escape_html(CBuffer *b, const char *s)
@@ -76,7 +110,7 @@ static char *copy_string_field(GSValue object, const char *key, const char *fall
     GSValue value = get_field(object, key);
     const char *source = value.type == V_STRING ? api->cstring(value) : fallback;
     size_t length = strlen(source ? source : "");
-    char *copy = malloc(length + 1);
+    char *copy = module_alloc(length + 1);
     if (copy) memcpy(copy, source ? source : "", length + 1);
     if (value.type != V_NULL) api->release(value);
     return copy;
@@ -286,7 +320,7 @@ static GSValue construct_page(GSValue *args, size_t argc)
     char *js = copy_string_field(options, "js", "");
     char *lang = copy_string_field(options, "lang", "en");
     if (!title || !body || !css || !js || !lang) {
-        free(title); free(body); free(css); free(js); free(lang);
+        module_free(title); module_free(body); module_free(css); module_free(js); module_free(lang);
         return api->null();
     }
     CBuffer out = {0};
@@ -303,7 +337,7 @@ static GSValue construct_page(GSValue *args, size_t argc)
         append(&out, "\n<script>\n") &&
         append(&out, js) &&
         append(&out, "\n</script>\n</body>\n</html>\n");
-    free(title); free(body); free(css); free(js); free(lang);
+    module_free(title); module_free(body); module_free(css); module_free(js); module_free(lang);
     if (!ok) { clear(&out); return api->null(); }
     GSValue result = api->string(out.data ? out.data : "");
     clear(&out);
@@ -358,6 +392,9 @@ GSValue greenServeFE_module_init(const GSNativeAPI *native_api)
         return (GSValue){0};
     api = native_api;
     GSValue module = api->object();
+    GSValue version = api->string("1.0.1");
+    api->object_set(&module, "version", version);
+    api->release(version);
     GSValue fn;
 #define EXPORT_FN(name, function) do { fn = api->native(function); api->object_set(&module, name, fn); api->release(fn); } while (0)
     EXPORT_FN("page", construct_page);
